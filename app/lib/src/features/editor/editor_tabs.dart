@@ -31,6 +31,33 @@ class _EditorTabsState extends State<EditorTabs> {
   Offset? _downPosition;
   bool _dragging = false;
 
+  @override
+  void initState() {
+    super.initState();
+    widget.state.addListener(_onStateChanged);
+  }
+
+  @override
+  void didUpdateWidget(covariant EditorTabs oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.state != widget.state) {
+      oldWidget.state.removeListener(_onStateChanged);
+      widget.state.addListener(_onStateChanged);
+    }
+  }
+
+  @override
+  void dispose() {
+    widget.state.removeListener(_onStateChanged);
+    super.dispose();
+  }
+
+  /// 外层编辑器为了不重建 Quill 已经不再监听整个 AppState；
+  /// 标签栏自己跟着打开列表 / 标题 / 当前标签刷新。
+  void _onStateChanged() {
+    if (mounted) setState(() {});
+  }
+
   GlobalKey _keyFor(String id) =>
       _tabKeys.putIfAbsent(id, () => GlobalKey());
 

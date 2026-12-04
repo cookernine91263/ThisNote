@@ -3,12 +3,12 @@ import 'package:lucide_icons_flutter/lucide_icons.dart';
 import 'package:provider/provider.dart';
 import 'package:url_launcher/url_launcher.dart';
 
+import '../core/brand_icon.dart';
 import '../core/i18n.dart';
 import '../core/motion.dart';
 import '../core/theme.dart';
 import '../core/ui.dart';
 import '../state/app_state.dart';
-import 'splash.dart';
 
 /// 项目主页。引导页、设置页和 README 用的是同一个地址。
 const thisNoteRepoUrl = 'https://github.com/cookernine91263/ThisNote';
@@ -197,7 +197,7 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
                         ),
                       ),
                   const Spacer(),
-                  const Seal(size: 26, radius: 7),
+                  const BrandIcon(size: 26),
                 ],
               ),
             ),

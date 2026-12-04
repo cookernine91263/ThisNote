@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_quill/flutter_quill.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
@@ -40,12 +42,32 @@ class StyleCheckPanel extends StatefulWidget {
 class _StyleCheckPanelState extends State<StyleCheckPanel> {
   int _revision = -1;
   List<StyleIssue> _issues = const [];
+  DateTime _lastRun = DateTime.fromMillisecondsSinceEpoch(0);
+  Timer? _throttle;
 
   void _refresh() {
     final revision = widget.session.revision;
     if (revision == _revision) return;
+    // 全文文风检查要扫好几遍正则；写字时每隔几毫秒跑一次会把输入
+    // 拖慢。停顿约半秒后再算一次即可。
+    final wait = const Duration(milliseconds: 450);
+    final elapsed = DateTime.now().difference(_lastRun);
+    if (elapsed < wait) {
+      _throttle?.cancel();
+      _throttle = Timer(wait - elapsed, () {
+        if (mounted) setState(() {});
+      });
+      return;
+    }
+    _lastRun = DateTime.now();
     _revision = revision;
     _issues = checkChineseStyle(widget.session.plainText);
+  }
+
+  @override
+  void dispose() {
+    _throttle?.cancel();
+    super.dispose();
   }
 
   String _kindLabel(StyleIssueKind kind) => switch (kind) {

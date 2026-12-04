@@ -22,11 +22,13 @@ class OutlinePanel extends StatefulWidget {
   const OutlinePanel({
     required this.session,
     this.docked = false,
+    this.onClose,
     super.key,
   });
 
   final EditorSession session;
   final bool docked;
+  final VoidCallback? onClose;
 
   @override
   State<OutlinePanel> createState() => _OutlinePanelState();
@@ -231,7 +233,7 @@ class _OutlinePanelState extends State<OutlinePanel> {
                       icon: LucideIcons.x,
                       size: 24,
                       iconSize: 13,
-                      onPressed: session.toggleOutline,
+                      onPressed: widget.onClose ?? session.toggleOutline,
                     ),
                   ],
                 ),

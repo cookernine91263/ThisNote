@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Android 12+ 的系统开屏是强制绘制的，无法关闭。
+     这里放一张透明图标盖住系统默认的应用图标，让原生开屏只剩纸色，
+     与 Flutter 的 SplashScreen 首帧接上，不再出现「深色底 + 图标」的闪屏。 -->
+<shape xmlns:android="http://schemas.android.com/apk/res/android"
+    android:shape="rectangle">
+    <solid android:color="@android:color/transparent" />
+</shape>

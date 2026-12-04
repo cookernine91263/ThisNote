@@ -29,7 +29,8 @@ Future<void> main() async {
     await windowManager.ensureInitialized();
     const options = WindowOptions(
       size: Size(1400, 900),
-      minimumSize: Size(1020, 680),
+      // 允许把窗口缩到手机尺寸：宽度低于断点时整套界面会换成手机版。
+      minimumSize: Size(400, 640),
       center: true,
       title: '此记 · ThisNote',
       titleBarStyle: TitleBarStyle.hidden,

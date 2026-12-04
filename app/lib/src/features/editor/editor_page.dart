@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:file_selector/file_selector.dart';
@@ -9,6 +10,7 @@ import 'package:path/path.dart' as p;
 import 'package:provider/provider.dart';
 import 'package:url_launcher/url_launcher.dart';
 
+import '../../core/action_sheet.dart';
 import '../../core/format.dart';
 import '../../core/i18n.dart';
 import '../../core/icons.dart';
@@ -28,6 +30,8 @@ import 'editor_toolbar.dart';
 import 'find_bar.dart';
 import 'huazi.dart';
 import 'image_embed.dart';
+import 'ink_overlay.dart';
+import 'ink_palette.dart';
 import 'note_link_picker.dart';
 import 'outline_panel.dart';
 import 'paragraph_focus.dart';
@@ -52,8 +56,17 @@ const Map<String, String> _en = <String, String>{
   '历史版本': 'Version history',
   '专注模式 · Ctrl Shift F': 'Focus mode · Ctrl Shift F',
   '更多': 'More',
+  '写作辅助': 'Writing tools',
+  '笔记管理': 'Manage note',
+  '版本与模板': 'Versions and templates',
+  '复制为': 'Copy as',
+  '公众号排版': 'WeChat-ready formatting',
+  '操作失败：{error}': 'Action failed: {error}',
+  '请先重试保存笔记': 'Retry saving the note first',
+  '无法读取历史版本': 'Could not load version history',
   '打字机模式': 'Typewriter mode',
   '段落聚焦': 'Paragraph focus',
+  '单行聚焦': 'Line focus',
   '文风检查': 'Style check',
   '双向链接': 'Backlinks',
   '分屏': 'Split view',
@@ -205,165 +218,168 @@ class EditorPage extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final state = context.watch<AppState>();
-    final session = sessionOverride ?? state.session;
+    // 只订阅「当前会话」。保存状态、统计、列表 revision 每 900ms 都会
+    // 变一次，如果这里 watch 整个 AppState，Quill 的整篇长文档会被
+    // 无谓地重建（导入长篇后尤其明显）。
+    final state = context.read<AppState>();
+    final session =
+        sessionOverride ??
+        context.select<AppState, EditorSession?>((value) => value.session);
     if (session == null) return const SizedBox.shrink();
     final c = AppPalette.of(context);
 
-    final body = Column(
-      children: [
-        if (!zen && !mobile && !secondary) EditorTabs(state: state),
-        if (!zen)
-          _EditorTopBar(
-            mobile: mobile,
-            session: session,
-            secondary: secondary,
-            onBack: onBack,
-            onToggleZen: onToggleZen,
-            onCloseSecondary: onCloseSecondary,
-          ),
-        if (!zen && state.saveStatus == SaveStatus.error)
-          _SaveErrorBanner(state: state, session: session, mobile: mobile),
-        if (!zen && !mobile)
-          EditorToolbar(controller: session.controller, session: session),
-        // 查找条占一行，不浮在纸面上盖住标题和日期。
-        AnimatedBuilder(
-          animation: session,
-          builder: (context, _) {
-            if (zen || !session.findOpen) return const SizedBox.shrink();
-            return Padding(
-              padding: EdgeInsets.fromLTRB(
-                mobile ? 8 : 24,
-                8,
-                mobile ? 8 : 24,
-                0,
+    final body = LayoutBuilder(
+      builder: (context, constraints) {
+        final floating = mobile || constraints.maxWidth < 720;
+        final motion = MediaQuery.disableAnimationsOf(context)
+            ? Duration.zero
+            : Motion.fast;
+        return Column(
+          key: ValueKey(session.note.id),
+          children: [
+            if (!zen && !mobile && !secondary) EditorTabs(state: state),
+            if (!zen)
+              _EditorTopBar(
+                mobile: mobile,
+                floating: floating,
+                session: session,
+                secondary: secondary,
+                onBack: onBack,
+                onToggleZen: onToggleZen,
+                onCloseSecondary: onCloseSecondary,
               ),
-              child: Align(
-                alignment: Alignment.centerRight,
-                child: FindBar(session: session, mobile: mobile),
+            _SaveErrorSlot(session: session, mobile: mobile),
+            if (!zen && !mobile)
+              EditorToolbar(
+                controller: session.controller,
+                session: session,
+                floatingPanels: floating,
               ),
-            );
-          },
-        ),
-        Expanded(
-          child: Row(
-            children: [
-              Expanded(
-                child: Stack(
-                  children: [
-                    Positioned.fill(
-                      child: _EditorCanvas(
-                        mobile: mobile,
-                        zen: zen,
-                        session: session,
-                        onToggleZen: onToggleZen,
-                      ),
-                    ),
-                    if (!zen && mobile)
-                      Positioned(
-                        top: 10,
-                        left: 8,
-                        child: AnimatedBuilder(
-                          animation: session,
-                          builder: (context, _) => session.outlineOpen
-                              ? OutlinePanel(session: session)
-                              : const SizedBox.shrink(),
-                        ),
-                      ),
-                  ],
-                ),
-              ),
-              if (!zen)
-                AnimatedBuilder(
-                  animation: session,
-                  builder: (context, _) {
-                    final open = session.outlineOpen && !mobile;
-                    return ClipRect(
-                      child: AnimatedContainer(
-                        duration: Motion.base,
-                        curve: Motion.enter,
-                        width: open ? 220 : 0,
-                        child: open
-                            ? OutlinePanel(session: session, docked: true)
-                            : const SizedBox.shrink(),
-                      ),
-                    );
-                  },
-                ),
-              if (!zen && !mobile)
-                AnimatedBuilder(
-                  animation: session,
-                  builder: (context, _) {
-                    final open = session.backlinksOpen;
-                    return ClipRect(
-                      child: AnimatedContainer(
-                        duration: Motion.base,
-                        curve: Motion.enter,
-                        width: open ? 260 : 0,
-                        child: open
-                            ? BacklinksPanel(
-                                session: session,
-                                onClose: session.toggleBacklinks,
-                              )
-                            : const SizedBox.shrink(),
-                      ),
-                    );
-                  },
-                ),
-              if (!zen && !mobile)
-                AnimatedBuilder(
-                  animation: session,
-                  builder: (context, _) {
-                    final open = session.styleCheckOpen;
-                    return ClipRect(
-                      child: AnimatedContainer(
-                        duration: Motion.base,
-                        curve: Motion.enter,
-                        width: open ? 260 : 0,
-                        child: open
-                            ? StyleCheckPanel(
-                                session: session,
-                                onClose: session.toggleStyleCheck,
-                              )
-                            : const SizedBox.shrink(),
-                      ),
-                    );
-                  },
-                ),
-              if (!zen && !mobile)
-                AnimatedBuilder(
-                  animation: session,
-                  builder: (context, _) {
-                    final open = session.aiOpen;
-                    return ClipRect(
-                      child: AnimatedContainer(
-                        duration: Motion.base,
-                        curve: Motion.enter,
-                        width: open ? 380 : 0,
-                        child: open
-                            ? AiChatPanel(
-                                session: session,
-                                docked: true,
-                                onClose: () => session.setAiOpen(false),
-                              )
-                            : const SizedBox.shrink(),
-                      ),
-                    );
-                  },
-                ),
-            ],
-          ),
-        ),
-        if (!zen && mobile)
-          SafeArea(
-            top: false,
-            child: EditorToolbar(
-              controller: session.controller,
-              session: session,
-              mobile: true,
+            // 查找条占一行，不浮在纸面上盖住标题和日期。
+            AnimatedBuilder(
+              animation: session,
+              builder: (context, _) {
+                if (zen || !session.findOpen) return const SizedBox.shrink();
+                return Padding(
+                  padding: EdgeInsets.fromLTRB(
+                    mobile ? 8 : 24,
+                    8,
+                    mobile ? 8 : 24,
+                    0,
+                  ),
+                  child: Align(
+                    alignment: Alignment.centerRight,
+                    child: FindBar(session: session, mobile: mobile),
+                  ),
+                );
+              },
             ),
-          ),
-      ],
+            Expanded(
+              key: const ValueKey('editing-surface'),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: _EditorCanvas(
+                      mobile: mobile,
+                      zen: zen,
+                      session: session,
+                      onToggleZen: onToggleZen,
+                    ),
+                  ),
+                  if (!zen && !floating)
+                    AnimatedBuilder(
+                      animation: session,
+                      builder: (context, _) {
+                        final open = session.outlineOpen;
+                        return ClipRect(
+                          child: AnimatedContainer(
+                            duration: motion,
+                            curve: Motion.enter,
+                            width: open ? 220 : 0,
+                            child: open
+                                ? OutlinePanel(session: session, docked: true)
+                                : const SizedBox.shrink(),
+                          ),
+                        );
+                      },
+                    ),
+                  if (!zen && !floating)
+                    AnimatedBuilder(
+                      animation: session,
+                      builder: (context, _) {
+                        final open = session.backlinksOpen;
+                        return ClipRect(
+                          child: AnimatedContainer(
+                            duration: motion,
+                            curve: Motion.enter,
+                            width: open ? 260 : 0,
+                            child: open
+                                ? BacklinksPanel(
+                                    session: session,
+                                    onClose: session.toggleBacklinks,
+                                  )
+                                : const SizedBox.shrink(),
+                          ),
+                        );
+                      },
+                    ),
+                  if (!zen && !floating)
+                    AnimatedBuilder(
+                      animation: session,
+                      builder: (context, _) {
+                        final open = session.styleCheckOpen;
+                        return ClipRect(
+                          child: AnimatedContainer(
+                            duration: motion,
+                            curve: Motion.enter,
+                            width: open ? 260 : 0,
+                            child: open
+                                ? StyleCheckPanel(
+                                    session: session,
+                                    onClose: session.toggleStyleCheck,
+                                  )
+                                : const SizedBox.shrink(),
+                          ),
+                        );
+                      },
+                    ),
+                  if (!zen && !floating)
+                    AnimatedBuilder(
+                      animation: session,
+                      builder: (context, _) {
+                        final open = session.aiOpen;
+                        return ClipRect(
+                          child: AnimatedContainer(
+                            duration: motion,
+                            curve: Motion.enter,
+                            width: open ? 380 : 0,
+                            child: open
+                                ? AiChatPanel(
+                                    session: session,
+                                    docked: true,
+                                    onClose: () => session.setAiOpen(false),
+                                  )
+                                : const SizedBox.shrink(),
+                          ),
+                        );
+                      },
+                    ),
+                ],
+              ),
+            ),
+            if (!zen && mobile)
+              SafeArea(
+                top: false,
+                child: EditorToolbar(
+                  controller: session.controller,
+                  session: session,
+                  mobile: true,
+                  floatingPanels: true,
+                ),
+              ),
+          ],
+        );
+      },
     );
 
     if (mobile) {
@@ -385,6 +401,7 @@ class EditorPage extends StatelessWidget {
 class _EditorTopBar extends StatelessWidget {
   const _EditorTopBar({
     required this.mobile,
+    required this.floating,
     required this.session,
     this.secondary = false,
     this.onBack,
@@ -393,6 +410,7 @@ class _EditorTopBar extends StatelessWidget {
   });
 
   final bool mobile;
+  final bool floating;
   final EditorSession session;
   final bool secondary;
   final VoidCallback? onBack;
@@ -402,92 +420,130 @@ class _EditorTopBar extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final c = AppPalette.of(context);
-    final state = context.watch<AppState>();
+    final state = context.read<AppState>();
     final note = session.note;
+    final compact = floating && !mobile;
 
-    return LayoutBuilder(
-      builder: (context, constraints) {
-        // 分屏时每一栏只有半宽，标题栏要收掉字数与保存文案，
-        // 左侧元信息也要能省略，否则右侧图标会把整行挤爆。
-        final compact = !mobile && constraints.maxWidth < 720;
-        return Container(
-          height: mobile ? 50 : 52,
-          padding: EdgeInsets.symmetric(horizontal: mobile ? 8 : 18),
-          decoration: BoxDecoration(
-            color: c.paper,
-            border: Border(bottom: BorderSide(color: c.line)),
-          ),
-          child: Row(
-            children: [
-              if (mobile)
-                SoftIconButton(
-                  icon: LucideIcons.arrowLeft,
-                  tooltip: _t('返回'),
-                  onPressed: onBack,
-                )
-              else
-                Expanded(
-                  child: Row(
-                    children: [
-                      Icon(kindIcon(note.kind), size: 14, color: c.inkMuted),
-                      const SizedBox(width: 7),
-                      Flexible(
-                        child: Text(
-                          note.kind.label,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            fontFamily: 'NotoSansSC',
-                            fontSize: 11,
-                            color: c.inkMuted,
-                          ),
+    void showPanel(Widget Function(VoidCallback close) builder) {
+      showActionSheet<void>(
+        context,
+        builder: (sheetContext) => SizedBox(
+          height: 440,
+          child: builder(() => Navigator.of(sheetContext).pop()),
+        ),
+      );
+    }
+
+    void outline() {
+      if (floating) {
+        showPanel(
+          (close) =>
+              OutlinePanel(session: session, docked: true, onClose: close),
+        );
+      } else {
+        session.toggleOutline();
+      }
+    }
+
+    void backlinks() {
+      if (floating) {
+        showPanel((close) => BacklinksPanel(session: session, onClose: close));
+      } else {
+        session.toggleBacklinks();
+      }
+    }
+
+    void styleCheck() {
+      if (floating) {
+        showPanel((close) => StyleCheckPanel(session: session, onClose: close));
+      } else {
+        session.toggleStyleCheck();
+      }
+    }
+
+    void history() => _showHistory(context, state, session);
+
+    return Container(
+      height: mobile ? 50 : 52,
+      padding: EdgeInsets.symmetric(horizontal: mobile ? 8 : 18),
+      decoration: BoxDecoration(
+        color: c.paper,
+        border: Border(bottom: BorderSide(color: c.line)),
+      ),
+      child: Row(
+        children: [
+          if (mobile)
+            SoftIconButton(
+              icon: LucideIcons.arrowLeft,
+              tooltip: _t('返回'),
+              onPressed: onBack,
+            )
+          else
+            Expanded(
+              child: AnimatedBuilder(
+                animation: session,
+                builder: (context, _) => Row(
+                  children: [
+                    Icon(kindIcon(note.kind), size: 14, color: c.inkMuted),
+                    const SizedBox(width: 7),
+                    Flexible(
+                      child: Text(
+                        note.kind.label,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontFamily: 'NotoSansSC',
+                          fontSize: 11,
+                          color: c.inkMuted,
                         ),
                       ),
-                      const SizedBox(width: 8),
-                      Dot(size: 2, color: c.lineStrong),
-                      const SizedBox(width: 8),
-                      Flexible(
-                        child: Text(
-                          shortDate(note.createdAt),
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            fontFamily: 'NotoSansSC',
-                            fontSize: 10.5,
-                            color: c.inkMuted,
-                          ),
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              if (!mobile && !compact) ...[
-                AnimatedBuilder(
-                  animation: session.controller,
-                  builder: (context, _) => Text(
-                    _wordCount(session.words),
-                    style: TextStyle(
-                      fontFamily: 'NotoSansSC',
-                      fontSize: 10.5,
-                      color: c.inkMuted,
                     ),
-                  ),
+                    const SizedBox(width: 8),
+                    Dot(size: 2, color: c.lineStrong),
+                    const SizedBox(width: 8),
+                    Flexible(
+                      child: Text(
+                        shortDate(note.createdAt),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontFamily: 'NotoSansSC',
+                          fontSize: 10.5,
+                          color: c.inkMuted,
+                        ),
+                      ),
+                    ),
+                  ],
                 ),
-                const SizedBox(width: 16),
-              ],
+              ),
+            ),
+          if (!mobile && !compact) ...[
+            AnimatedBuilder(
+              animation: session.controller,
+              builder: (context, _) => Text(
+                _wordCount(session.words),
+                style: TextStyle(
+                  fontFamily: 'NotoSansSC',
+                  fontSize: 10.5,
+                  color: c.inkMuted,
+                ),
+              ),
+            ),
+            const SizedBox(width: 16),
+          ],
           AnimatedBuilder(
             animation: session,
             builder: (context, _) {
-              final status =
-                  session.dirty ? SaveStatus.saving : state.saveStatus;
+              final status = session.saveStatus;
               final statusText = switch (status) {
-                SaveStatus.saving => _t(session.dirty ? '正在写…' : '正在保存'),
+                SaveStatus.saving => _t(session.isSaving ? '正在保存' : '正在写…'),
                 SaveStatus.error => _t('保存失败'),
-                SaveStatus.saved => session.lastSaved == null
-                    ? _t('已保存')
-                    : _t('已保存 {time}', {
-                        'time': timeLabel(session.lastSaved!),
-                      }),
+                SaveStatus.saved =>
+                  session.lastSaved == null
+                      ? _t('已保存')
+                      : _t('已保存 {time}', {
+                          'time': timeLabel(session.lastSaved!),
+                        }),
                 SaveStatus.idle => _t('已保存'),
               };
               final statusColor = switch (status) {
@@ -495,27 +551,36 @@ class _EditorTopBar extends StatelessWidget {
                 SaveStatus.error => c.danger,
                 _ => c.sage,
               };
-              return AnimatedSwitcher(
-                duration: Motion.fast,
-                child: Row(
-                  key: ValueKey(statusText),
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    StatusDot(
-                      color: statusColor,
-                      active: status == SaveStatus.saving,
-                    ),
-                    const SizedBox(width: 6),
-                    if (!mobile && !compact)
-                      Text(
-                        statusText,
-                        style: TextStyle(
-                          fontFamily: 'NotoSansSC',
-                          fontSize: 9.5,
-                          color: c.inkMuted,
+              return Semantics(
+                liveRegion: status == SaveStatus.error,
+                label: statusText,
+                child: Tooltip(
+                  message: statusText,
+                  child: AnimatedSwitcher(
+                    duration: Motion.durationOf(context, Motion.fast),
+                    child: Row(
+                      key: ValueKey(statusText),
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        StatusDot(
+                          color: statusColor,
+                          active:
+                              status == SaveStatus.saving &&
+                              !MediaQuery.disableAnimationsOf(context),
                         ),
-                      ),
-                  ],
+                        const SizedBox(width: 6),
+                        if (!mobile && !compact)
+                          Text(
+                            statusText,
+                            style: TextStyle(
+                              fontFamily: 'NotoSansSC',
+                              fontSize: 9.5,
+                              color: c.inkMuted,
+                            ),
+                          ),
+                      ],
+                    ),
+                  ),
                 ),
               );
             },
@@ -535,65 +600,9 @@ class _EditorTopBar extends StatelessWidget {
                 SoftIconButton(
                   icon: LucideIcons.listTree,
                   tooltip: _t('目录'),
-                  active: session.outlineOpen,
-                  onPressed: session.toggleOutline,
+                  active: !floating && session.outlineOpen,
+                  onPressed: outline,
                 ),
-                if (!compact)
-                  SoftIconButton(
-                    icon: LucideIcons.link,
-                    tooltip: _t('双向链接'),
-                    active: session.backlinksOpen,
-                    onPressed: () {
-                      if (mobile) {
-                        showModalBottomSheet<void>(
-                          context: context,
-                          backgroundColor: c.surface,
-                          shape: const RoundedRectangleBorder(
-                            borderRadius: BorderRadius.vertical(
-                              top: Radius.circular(18),
-                            ),
-                          ),
-                          builder: (sheetContext) => SizedBox(
-                            height: 440,
-                            child: BacklinksPanel(
-                              session: session,
-                              onClose: () => Navigator.of(sheetContext).pop(),
-                            ),
-                          ),
-                        );
-                      } else {
-                        session.toggleBacklinks();
-                      }
-                    },
-                  ),
-                if (!compact)
-                  SoftIconButton(
-                    icon: LucideIcons.spellCheck,
-                    tooltip: _t('文风检查'),
-                    active: session.styleCheckOpen,
-                    onPressed: () {
-                      if (mobile) {
-                        showModalBottomSheet<void>(
-                          context: context,
-                          backgroundColor: c.surface,
-                          shape: const RoundedRectangleBorder(
-                            borderRadius: BorderRadius.vertical(
-                              top: Radius.circular(18),
-                            ),
-                          ),
-                          builder: (sheetContext) => SizedBox(
-                            height: 440,
-                            child: StyleCheckPanel(
-                              session: session,
-                              onClose: () => Navigator.of(sheetContext).pop(),
-                            ),
-                          ),
-                        );
-                      } else {
-                        session.toggleStyleCheck();
-                      }
-                    },
-                  ),
               ],
             ),
           ),
@@ -618,36 +627,31 @@ class _EditorTopBar extends StatelessWidget {
                 }
               },
             ),
-          if (!secondary) ...[
-            SoftIconButton(
-              icon: LucideIcons.share2,
-              tooltip: _t('导出 · 图片 / PDF / Word'),
-              onPressed: () => showExportSheet(context),
-            ),
-            if (!compact)
-              SoftIconButton(
-                icon: LucideIcons.history,
-                tooltip: _t('历史版本'),
-                onPressed: () => _showHistory(context, state, session),
-              ),
-            if (!mobile && !compact)
-              SoftIconButton(
-                icon: LucideIcons.focus,
-                tooltip: _t('专注模式 · Ctrl Shift F'),
-                onPressed: onToggleZen,
-              ),
-            _MoreMenu(mobile: mobile, onBack: onBack),
-          ],
+          SoftIconButton(
+            icon: LucideIcons.share2,
+            tooltip: _t('导出 · 图片 / PDF / Word'),
+            onPressed: () => showExportSheet(context, noteId: note.id),
+          ),
+          _MoreMenu(
+            session: session,
+            mobile: mobile,
+            showBacklinks: backlinks,
+            showStyleCheck: styleCheck,
+            showHistory: history,
+            toggleZen: onToggleZen,
+          ),
           SizedBox(width: mobile ? 4 : 8),
         ],
       ),
     );
-      },
-    );
   }
 
   void _showHistory(
-      BuildContext context, AppState state, EditorSession session) {
+    BuildContext context,
+    AppState state,
+    EditorSession session,
+  ) {
+    final history = state.historyFor(session.note.id);
     showDialog<void>(
       context: context,
       builder: (context) {
@@ -696,8 +700,11 @@ class _EditorTopBar extends StatelessWidget {
                   const SizedBox(height: 14),
                   Flexible(
                     child: FutureBuilder<List<Snapshot>>(
-                      future: state.historyFor(session.note.id),
+                      future: history,
                       builder: (context, snap) {
+                        if (snap.hasError) {
+                          return Center(child: Text(_t('无法读取历史版本')));
+                        }
                         if (!snap.hasData) {
                           return const Center(
                             child: Padding(
@@ -778,14 +785,20 @@ class _EditorTopBar extends StatelessWidget {
                                 ),
                                 TextButton(
                                   onPressed: () async {
-                                     final ok = await showConfirm(
-                                       context,
-                                       title: _t('回到这个版本？'),
-                                       message: _t('当前内容会先存成一个新的历史版本，之后还能再回来。'),
-                                       confirmLabel: _t('回到这里'),
-                                     );                                    if (ok) {
-                                      await state.restoreSnapshot(s);
-                                      if (context.mounted) Navigator.of(context).pop();
+                                    final ok = await showConfirm(
+                                      context,
+                                      title: _t('回到这个版本？'),
+                                      message: _t('当前内容会先存成一个新的历史版本，之后还能再回来。'),
+                                      confirmLabel: _t('回到这里'),
+                                    );
+                                    if (!ok || !context.mounted) return;
+                                    final restored = await state
+                                        .restoreSnapshot(s, editor: session);
+                                    if (!context.mounted) return;
+                                    if (restored) {
+                                      Navigator.of(context).pop();
+                                    } else {
+                                      showToast(context, _t('请先重试保存笔记'));
                                     }
                                   },
                                   child: Text(
@@ -814,228 +827,424 @@ class _EditorTopBar extends StatelessWidget {
   }
 }
 
-class _MoreMenu extends StatelessWidget {
-  const _MoreMenu({required this.mobile, this.onBack});
+class _MoreMenu extends StatefulWidget {
+  const _MoreMenu({
+    required this.session,
+    required this.mobile,
+    this.showBacklinks,
+    this.showStyleCheck,
+    this.showHistory,
+    this.toggleZen,
+  });
+
+  final EditorSession session;
   final bool mobile;
-  final VoidCallback? onBack;
+  final VoidCallback? showBacklinks;
+  final VoidCallback? showStyleCheck;
+  final VoidCallback? showHistory;
+  final VoidCallback? toggleZen;
+
+  @override
+  State<_MoreMenu> createState() => _MoreMenuState();
+}
+
+class _MoreMenuState extends State<_MoreMenu> {
+  final _menuFocus = FocusNode();
+
+  @override
+  void dispose() {
+    _menuFocus.dispose();
+    super.dispose();
+  }
 
   @override
   Widget build(BuildContext context) {
-    final c = AppPalette.of(context);
-    final state = context.watch<AppState>();
-    final note = state.current;
-    return PopupMenuButton<String>(
-      tooltip: _t('更多'),
-      color: c.surface,
-      position: PopupMenuPosition.under,
-      icon: Icon(LucideIcons.ellipsis, size: 18, color: c.inkSoft),
-      onSelected: (value) async {
-        if (note == null) return;
-        switch (value) {
-          case 'pin':
-            final matches = state.notes.where((n) => n.id == note.id);
-            if (matches.isNotEmpty) await state.togglePin(matches.first);
-            break;
-          case 'fixed':
-            final matches = state.notes.where((n) => n.id == note.id);
-            if (matches.isNotEmpty) await state.toggleFixed(matches.first);
-            break;
-          case 'fav':
-            final matches = state.notes.where((n) => n.id == note.id);
-            if (matches.isNotEmpty) await state.toggleFavorite(matches.first);
-            break;
-          case 'duplicate':
-            final copy = await state.duplicateNote(note.id);
-            if (copy != null && context.mounted) {
-              showToast(context, _t('已复制一份'), icon: LucideIcons.copy);
-            }
-            break;
-          case 'trash':
-            // 不再先弹确认框：删除立刻发生，用撤销兜住误触。
-            showToast(
-              context,
-              _t('已移到回收站'),
-              actionLabel: _t('撤销'),
-              onAction: () => state.restoreNote(note.id),
-            );
-            await state.trashNote(note.id);
-            onBack?.call();
-            break;
-          case 'typewriter':
-            await state.updateSettings((s) => s.typewriter = !s.typewriter);
-            break;
-          case 'paragraphFocus':
-            await state.updateSettings(
-              (s) => s.paragraphFocus = !s.paragraphFocus,
-            );
-            break;
-          case 'styleCheck':
-            await state.updateSettings((s) => s.styleCheck = !s.styleCheck);
-            final open = state.settings.styleCheck;
-            if ((state.session?.styleCheckOpen ?? false) != open) {
-              state.session?.toggleStyleCheck();
-            }
-            break;
-          case 'goal':
-            await _editGoal(context, state, note);
-            break;
-          case 'sprint':
-            final s = state.session;
-            if (s == null) break;
-            if (s.sprintActive) {
-              s.stopSprint();
-            } else {
-              s.startSprint(25);
-            }
-            break;
-          case 'saveTemplate':
-            await _saveCurrentAsTemplate(context, state);
-            break;
-          case 'snapshot':
-            await state.session?.flush(snapshot: true);
-            if (context.mounted) {
-              showToast(
-                context,
-                _t('已存一个版本'),
-                icon: LucideIcons.history,
-              );
-            }
-            break;
-          case 'noteLink':
-            final target = await showNoteLinkPicker(
-              context,
-              state: state,
-              excludeId: note.id,
-            );
-            if (target != null && state.session != null) {
-              await state.insertNoteLink(state.session!, target);
-            }
-            break;
-          case 'typography':
-            final count = state.session?.normalizeTypography() ?? 0;
-            if (context.mounted) {
-              showToast(
-                context,
+    final session = widget.session;
+    final mobile = widget.mobile;
+    final showBacklinks = widget.showBacklinks;
+    final showStyleCheck = widget.showStyleCheck;
+    final showHistory = widget.showHistory;
+    final toggleZen = widget.toggleZen;
+    final state = context.read<AppState>();
+    final id = session.note.id;
+    final preferences = context
+        .select<AppState, (bool, EditorFocusMode, bool, bool, bool)>((state) {
+          final meta = state.metaById(id);
+          return (
+            state.settings.typewriter,
+            state.settings.editorFocusMode,
+            meta?.pinned ?? false,
+            meta?.fixed ?? false,
+            meta?.favorite ?? false,
+          );
+        });
+    final palette = AppPalette.of(context);
+    void toast(String message, IconData icon) {
+      if (context.mounted) showToast(context, message, icon: icon);
+    }
+
+    Future<void> run(_NoteAction action) async {
+      if (!context.mounted || !identical(state.editorFor(id), session)) return;
+      try {
+        await action.run();
+      } catch (error) {
+        toast(_t('操作失败：{error}', {'error': error}), LucideIcons.alertCircle);
+      }
+    }
+
+    Future<void> copy(String format) async {
+      final draft = session.draftSnapshot();
+      final exporter = NoteExporter(state.store);
+      final text = switch (format) {
+        'md' => exporter.markdown(draft),
+        'wechat' => await exporter.wechatHtml(draft),
+        _ => draft.text,
+      };
+      await Clipboard.setData(ClipboardData(text: text));
+      toast(
+        _t(switch (format) {
+          'md' => '已复制为 Markdown',
+          'wechat' => '已复制公众号排版',
+          _ => '已复制为纯文本',
+        }),
+        LucideIcons.check,
+      );
+    }
+
+    _NoteAction metaAction(
+      String label,
+      IconData icon,
+      Future<void> Function(NoteMeta) apply,
+    ) => _NoteAction(label, icon, () async {
+      final meta = state.metaById(id);
+      if (meta != null) await apply(meta);
+    });
+
+    return AnimatedBuilder(
+      animation: session,
+      builder: (context, _) {
+        final groups = [
+          _ActionGroup(_t('写作辅助'), LucideIcons.penLine, [
+            if (showStyleCheck != null)
+              _NoteAction(_t('文风检查'), LucideIcons.spellCheck, showStyleCheck),
+            if (toggleZen != null)
+              _NoteAction(
+                _t('专注模式 · Ctrl Shift F'),
+                LucideIcons.focus,
+                toggleZen,
+              ),
+            _NoteAction(
+              _t('打字机模式'),
+              LucideIcons.type,
+              () => state.updateSettings((s) => s.typewriter = !s.typewriter),
+              checked: preferences.$1,
+            ),
+            for (final (mode, label, icon) in [
+              (EditorFocusMode.paragraph, '段落聚焦', LucideIcons.alignLeft),
+              (EditorFocusMode.line, '单行聚焦', LucideIcons.scanLine),
+            ])
+              _NoteAction(
+                _t(label),
+                icon,
+                () => state.updateSettings(
+                  (s) => s.editorFocusMode = s.editorFocusMode == mode
+                      ? EditorFocusMode.off
+                      : mode,
+                ),
+                checked: preferences.$2 == mode,
+              ),
+            _NoteAction(
+              session.note.goalWords > 0
+                  ? _t('本篇目标：{n} 字', {'n': session.note.goalWords})
+                  : _t('设置本篇目标…'),
+              LucideIcons.target,
+              () => _editGoal(context, state, session),
+            ),
+            _NoteAction(
+              _t(session.sprintActive ? '结束冲刺' : '冲刺 25 分钟'),
+              LucideIcons.timer,
+              () => session.sprintActive
+                  ? session.stopSprint()
+                  : session.startSprint(25),
+            ),
+            _NoteAction(_t('整理排版'), LucideIcons.sparkles, () {
+              final count = session.normalizeTypography();
+              toast(
                 count == 0
                     ? _t('这段文字已经很整齐了')
-                    : _t('已整理 {count} 段排版，Ctrl Z 可撤销', {
-                        'count': count,
-                      }),
-                icon: count == 0 ? LucideIcons.check : LucideIcons.sparkles,
+                    : _t('已整理 {count} 段排版，Ctrl Z 可撤销', {'count': count}),
+                count == 0 ? LucideIcons.check : LucideIcons.sparkles,
               );
-            }
-            break;
-          case 'copyWechat':
-            await state.saveNow();
-            final html = await NoteExporter(state.store).wechatHtml(note);
-            await Clipboard.setData(ClipboardData(text: html));
-            if (context.mounted) {
-              showToast(
+            }),
+          ]),
+          _ActionGroup(_t('笔记管理'), LucideIcons.notebook, [
+            metaAction(
+              _t(preferences.$3 ? '取消置顶' : '置顶'),
+              LucideIcons.pin,
+              state.togglePin,
+            ),
+            metaAction(
+              _t(preferences.$4 ? '取消固定' : '固定'),
+              LucideIcons.lock,
+              state.toggleFixed,
+            ),
+            metaAction(
+              _t(preferences.$5 ? '取消收藏' : '收藏'),
+              LucideIcons.star,
+              state.toggleFavorite,
+            ),
+            _NoteAction(_t('复制一份'), LucideIcons.copy, () async {
+              if (await state.duplicateNote(id) != null) {
+                toast(_t('已复制一份'), LucideIcons.copy);
+              }
+            }),
+            if (showBacklinks != null)
+              _NoteAction(_t('双向链接'), LucideIcons.link, showBacklinks),
+            _NoteAction(_t('插入笔记链接…'), LucideIcons.link2, () async {
+              final target = await showNoteLinkPicker(
                 context,
-                _t('已复制公众号排版'),
-                icon: LucideIcons.check,
+                state: state,
+                excludeId: id,
               );
-            }
-            break;
-          case 'copyMd':            await state.saveNow();
-            await Clipboard.setData(
-              ClipboardData(text: NoteExporter(state.store).markdown(note)),
+              if (target != null && identical(state.editorFor(id), session)) {
+                await state.insertNoteLink(session, target);
+              }
+            }),
+          ]),
+          _ActionGroup(_t('版本与模板'), LucideIcons.history, [
+            if (showHistory != null)
+              _NoteAction(_t('历史版本'), LucideIcons.history, showHistory),
+            _NoteAction(_t('存一个版本'), LucideIcons.save, () async {
+              if (await session.flush(snapshot: true)) {
+                toast(_t('已存一个版本'), LucideIcons.history);
+              }
+            }),
+            _NoteAction(
+              _t('存为模板…'),
+              LucideIcons.layoutTemplate,
+              () => _saveCurrentAsTemplate(context, state, session),
+            ),
+          ]),
+          _ActionGroup(_t('复制为'), LucideIcons.clipboard, [
+            _NoteAction('Markdown', LucideIcons.fileCode, () => copy('md')),
+            _NoteAction(_t('纯文本'), LucideIcons.fileText, () => copy('text')),
+            _NoteAction(
+              _t('公众号排版'),
+              LucideIcons.newspaper,
+              () => copy('wechat'),
+            ),
+          ]),
+        ];
+        final trash = _NoteAction(_t('移到回收站'), LucideIcons.trash2, () async {
+          final navigator = Navigator.of(context, rootNavigator: true);
+          final host = navigator.context;
+          final removed = await state.trashNote(id, reopenTab: !mobile);
+          if (!host.mounted) return;
+          if (removed) {
+            showToast(
+              host,
+              _t('已移到回收站'),
+              actionLabel: _t('撤销'),
+              targetOverlay: navigator.overlay,
+              onAction: () => state.restoreNote(id),
             );
-            if (context.mounted) {
-              showToast(context, _t('已复制为 Markdown'), icon: LucideIcons.check);
-            }
-            break;
-          case 'copyText':
-            await state.saveNow();
-            await Clipboard.setData(ClipboardData(text: note.text));
-            if (context.mounted) {
-              showToast(context, _t('已复制为纯文本'), icon: LucideIcons.check);
-            }
-            break;
-          case 'export':
-            await showExportSheet(context);
-            break;
+          } else {
+            showToast(
+              host,
+              _t('请先重试保存笔记'),
+              icon: LucideIcons.alertCircle,
+              targetOverlay: navigator.overlay,
+            );
+          }
+        }, danger: true);
+
+        if (mobile) {
+          return IconButton(
+            focusNode: _menuFocus,
+            tooltip: _t('更多'),
+            icon: Icon(LucideIcons.ellipsis, size: 18, color: palette.inkSoft),
+            onPressed: () async {
+              final action = await showActionSheet<_NoteAction>(
+                context,
+                builder: (_) => _MobileEditorMenu(groups: groups, trash: trash),
+              );
+              if (action != null) await run(action);
+            },
+          );
         }
+        final style = MenuStyle(
+          backgroundColor: WidgetStatePropertyAll(palette.surface),
+          surfaceTintColor: const WidgetStatePropertyAll(Colors.transparent),
+          shape: WidgetStatePropertyAll(
+            RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(10),
+              side: BorderSide(color: palette.line),
+            ),
+          ),
+        );
+        Widget item(_NoteAction action) => MenuItemButton(
+          leadingIcon: Icon(
+            action.checked == true ? LucideIcons.check : action.icon,
+            size: 16,
+          ),
+          onPressed: () => run(action),
+          child: Text(
+            action.label,
+            style: TextStyle(
+              color: action.danger ? palette.danger : palette.ink,
+            ),
+          ),
+        );
+        return MenuAnchor(
+          childFocusNode: _menuFocus,
+          style: style,
+          builder: (context, controller, child) => IconButton(
+            focusNode: _menuFocus,
+            tooltip: _t('更多'),
+            icon: Icon(LucideIcons.ellipsis, size: 18, color: palette.inkSoft),
+            onPressed: () =>
+                controller.isOpen ? controller.close() : controller.open(),
+          ),
+          menuChildren: [
+            for (final group in groups)
+              SubmenuButton(
+                menuStyle: style,
+                leadingIcon: Icon(
+                  group.icon,
+                  size: 16,
+                  color: palette.inkMuted,
+                ),
+                menuChildren: [
+                  for (final action in group.actions) item(action),
+                ],
+                child: Text(group.label),
+              ),
+            const Divider(height: 1),
+            item(trash),
+          ],
+        );
       },
-      itemBuilder: (context) => [
-        PopupMenuItem(
-          value: 'pin',
-          child: Text(note?.pinned == true ? _t('取消置顶') : _t('置顶')),
-        ),
-        PopupMenuItem(
-          value: 'fixed',
-          child: Text(note?.fixed == true ? _t('取消固定') : _t('固定')),
-        ),
-        PopupMenuItem(
-          value: 'fav',
-          child: Text(note?.favorite == true ? _t('取消收藏') : _t('收藏')),
-        ),
-        PopupMenuItem(value: 'duplicate', child: Text(_t('复制一份'))),
-        PopupMenuItem(value: 'export', child: Text(_t('导出…'))),
-        const PopupMenuDivider(),
-        PopupMenuItem(
-          value: 'typewriter',
-          child: Text(
-            '${state.settings.typewriter ? '✓ ' : ''}${_t('打字机模式')}',
+    );
+  }
+}
+
+class _ActionGroup {
+  const _ActionGroup(this.label, this.icon, this.actions);
+
+  final String label;
+  final IconData icon;
+  final List<_NoteAction> actions;
+}
+
+class _NoteAction {
+  const _NoteAction(
+    this.label,
+    this.icon,
+    this.run, {
+    this.checked,
+    this.danger = false,
+  });
+
+  final String label;
+  final IconData icon;
+  final FutureOr<void> Function() run;
+  final bool? checked;
+  final bool danger;
+}
+
+class _MobileEditorMenu extends StatefulWidget {
+  const _MobileEditorMenu({required this.groups, required this.trash});
+
+  final List<_ActionGroup> groups;
+  final _NoteAction trash;
+
+  @override
+  State<_MobileEditorMenu> createState() => _MobileEditorMenuState();
+}
+
+class _MobileEditorMenuState extends State<_MobileEditorMenu> {
+  late final _groupFocus = [for (final _ in widget.groups) FocusNode()];
+  int? _selected;
+
+  void _back() {
+    final previous = _selected;
+    if (previous == null) return;
+    setState(() => _selected = null);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _groupFocus[previous].requestFocus();
+    });
+  }
+
+  @override
+  void dispose() {
+    for (final focus in _groupFocus) {
+      focus.dispose();
+    }
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final selected = _selected;
+    final group = selected == null ? null : widget.groups[selected];
+    final palette = AppPalette.of(context);
+    final duration = MediaQuery.disableAnimationsOf(context)
+        ? Duration.zero
+        : Motion.fast;
+    Widget row(_NoteAction action) => ListTile(
+      leading: Icon(action.checked == true ? LucideIcons.check : action.icon),
+      title: Text(action.label),
+      textColor: action.danger ? palette.danger : palette.ink,
+      iconColor: action.danger ? palette.danger : palette.inkMuted,
+      onTap: () => Navigator.of(context).pop(action),
+    );
+    return PopScope(
+      canPop: selected == null,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop) _back();
+      },
+      child: AnimatedSwitcher(
+        duration: duration,
+        switchInCurve: Motion.enter,
+        layoutBuilder: (current, _) => current ?? const SizedBox.shrink(),
+        transitionBuilder: (child, animation) => FadeTransition(
+          opacity: animation,
+          child: SlideTransition(
+            position: Tween(
+              begin: Offset(group == null ? -0.035 : 0.035, 0),
+              end: Offset.zero,
+            ).animate(animation),
+            child: child,
           ),
         ),
-        PopupMenuItem(
-          value: 'paragraphFocus',
-          child: Text(
-            '${state.settings.paragraphFocus ? '✓ ' : ''}${_t('段落聚焦')}',
-          ),
+        child: ListView(
+          key: ValueKey(selected),
+          shrinkWrap: true,
+          padding: const EdgeInsets.only(bottom: 8),
+          children: [
+            if (group == null) ...[
+              for (final (index, entry) in widget.groups.indexed)
+                ListTile(
+                  focusNode: _groupFocus[index],
+                  leading: Icon(entry.icon, color: palette.inkMuted),
+                  title: Text(entry.label),
+                  trailing: const Icon(LucideIcons.chevronRight, size: 16),
+                  onTap: () => setState(() => _selected = index),
+                ),
+              const Divider(height: 1),
+              row(widget.trash),
+            ] else ...[
+              ListTile(
+                autofocus: true,
+                leading: const Icon(LucideIcons.arrowLeft),
+                title: Text(group.label),
+                onTap: _back,
+              ),
+              for (final action in group.actions) row(action),
+            ],
+          ],
         ),
-        PopupMenuItem(
-          value: 'styleCheck',
-          child: Text(
-            '${state.settings.styleCheck ? '✓ ' : ''}${_t('文风检查')}',
-          ),
-        ),
-        PopupMenuItem(
-          value: 'goal',
-          child: Text(
-            (note?.goalWords ?? 0) > 0
-                ? _t('本篇目标：{n} 字', {'n': note?.goalWords})
-                : _t('设置本篇目标…'),
-          ),
-        ),
-        PopupMenuItem(
-          value: 'noteLink',
-          child: Text(_t('插入笔记链接…')),
-        ),
-        PopupMenuItem(
-          value: 'sprint',
-          child: Text(
-            (state.session?.sprintActive ?? false)
-                ? _t('结束冲刺')
-                : _t('冲刺 25 分钟'),
-          ),
-        ),
-        PopupMenuItem(
-          value: 'snapshot',
-          child: Text(_t('存一个版本')),
-        ),
-        PopupMenuItem(
-          value: 'saveTemplate',
-          child: Text(_t('存为模板…')),
-        ),
-        const PopupMenuDivider(),
-        PopupMenuItem(value: 'typography', child: Text(_t('整理排版'))),
-        PopupMenuItem(value: 'copyMd', child: Text(_t('复制为 Markdown'))),
-        PopupMenuItem(
-          value: 'copyWechat',
-          child: Text(_t('复制为公众号排版')),
-        ),
-        PopupMenuItem(value: 'copyText', child: Text(_t('复制为纯文本'))),
-        const PopupMenuDivider(),
-        PopupMenuItem(
-          value: 'trash',
-          child: Text(
-            _t('移到回收站'),
-            style: const TextStyle(color: Color(0xFFB0473A)),
-          ),
-        ),
-      ],
+      ),
     );
   }
 }
@@ -1043,8 +1252,9 @@ class _MoreMenu extends StatelessWidget {
 Future<void> _editGoal(
   BuildContext context,
   AppState state,
-  Note note,
+  EditorSession editor,
 ) async {
+  final note = editor.note;
   final controller = TextEditingController(
     text: note.goalWords > 0 ? '${note.goalWords}' : '',
   );
@@ -1164,15 +1374,14 @@ Future<void> _editGoal(
     },
   );
   controller.dispose();
-  if (result != null) await state.setNoteGoal(result);
+  if (result != null) await state.setNoteGoal(result, editor: editor);
 }
 
 Future<void> _saveCurrentAsTemplate(
   BuildContext context,
   AppState state,
+  EditorSession session,
 ) async {
-  final session = state.session;
-  if (session == null) return;
   final controller = TextEditingController(
     text: session.note.title.trim().isEmpty
         ? _t('我的模板')
@@ -1260,7 +1469,7 @@ Future<void> _saveCurrentAsTemplate(
   );
   controller.dispose();
   if (name != null && name.isNotEmpty) {
-    await state.saveCurrentAsTemplate(name);
+    await state.saveCurrentAsTemplate(name, editor: session);
     if (context.mounted) {
       showToast(
         context,
@@ -1287,8 +1496,21 @@ class _EditorCanvas extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final c = AppPalette.of(context);
-    final state = context.watch<AppState>();
-    final width = state.settings.editorWidth.clamp(560.0, 980.0);
+    final state = context.read<AppState>();
+    // Saving and list updates should not rebuild the document viewport.
+    final config = context.select<AppState,
+        (double, double, double, double, double, bool, EditorFocusMode)>(
+      (value) => (
+        value.settings.editorWidth,
+        value.settings.editorScale,
+        value.settings.lineHeight,
+        value.settings.paragraphGap,
+        value.settings.letterSpacing,
+        value.settings.typewriter,
+        value.settings.editorFocusMode,
+      ),
+    );
+    final width = config.$1.clamp(560.0, 980.0);
     // 手机竖屏本来就比 560 窄，不受影响；横屏时把阅读列收在 620，
     // 避免一行铺到 40 个汉字、来回扫视。
     final readingWidth = mobile ? width.clamp(560.0, 620.0) : width;
@@ -1339,11 +1561,8 @@ class _EditorCanvas extends StatelessWidget {
                       Expanded(
                         child: LayoutBuilder(
                           builder: (context, constraints) {
-                            final typewriter = state.settings.typewriter;
-                            final edge = typewriter
-                                ? (constraints.maxHeight / 2 - 28)
-                                    .clamp(80.0, 420.0)
-                                : 0.0;
+                            final typewriter = config.$6;
+                            final edge = constraints.maxHeight / 2;
                             return Stack(
                               children: [
                                 Positioned.fill(
@@ -1376,11 +1595,11 @@ class _EditorCanvas extends StatelessWidget {
                                   autoFocus: false,
                                   customStyles: buildQuillStyles(
                                     c,
-                                    scale: state.settings.editorScale,
-                                    lineHeight: state.settings.lineHeight,
-                                    paragraphGap: state.settings.paragraphGap,
+                                    scale: config.$2 * (typewriter ? 1.12 : 1),
+                                    lineHeight: config.$3,
+                                    paragraphGap: config.$4,
                                     letterSpacing:
-                                        state.settings.letterSpacing,
+                                        config.$5,
                                   ),
                                   customStyleBuilder: (attribute) =>
                                       quillCustomStyle(
@@ -1469,20 +1688,54 @@ class _EditorCanvas extends StatelessWidget {
                                 ),
                               ),
                             ),
-                            if (state.settings.paragraphFocus)
-                              Positioned.fill(
-                                child: ClipRect(
-                                  child: ParagraphFocusOverlay(
-                                    session: session,
-                                    paper: mobile ? c.paper : c.surface,
-                                  ),
-                                ),
+                            Positioned.fill(
+                              child: EditorFocusOverlay(
+                                session: session,
+                                mode: config.$7,
+                                paper: mobile ? c.paper : c.surface,
                               ),
+                            ),
                             Positioned(
                               right: mobile ? 16 : 22,
                               bottom: 10,
                               child: IgnorePointer(
                                 child: _EditorFooter(session: session, mobile: mobile),
+                              ),
+                            ),
+                            Positioned.fill(
+                              child: ListenableBuilder(
+                                listenable: session,
+                                builder: (context, _) {
+                                  return Stack(
+                                    children: [
+                                      Positioned.fill(
+                                        child: InkOverlay(
+                                          ink: session.ink,
+                                          controller: session.controller,
+                                          editorKey: session.editorKey,
+                                          scrollController:
+                                              session.scrollController,
+                                          enabled: session.inkMode,
+                                          onExit: () =>
+                                              session.toggleInkMode(false),
+                                        ),
+                                      ),
+                                      if (session.inkMode)
+                                        Positioned(
+                                          left: 12,
+                                          right: 12,
+                                          bottom: 12,
+                                          child: Center(
+                                            child: InkPalette(
+                                              ink: session.ink,
+                                              onDone: () =>
+                                                  session.toggleInkMode(false),
+                                            ),
+                                          ),
+                                        ),
+                                    ],
+                                  );
+                                },
                               ),
                             ),
                           ],
@@ -1549,6 +1802,15 @@ class _TitleBlock extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    // 标签、心情、体裁这些元数据由 session 自己通知；外层画布为了
+    // 不重建 Quill 已经不再监听 session，这里单独刷新标题区。
+    return AnimatedBuilder(
+      animation: session,
+      builder: (context, _) => _buildContent(context),
+    );
+  }
+
+  Widget _buildContent(BuildContext context) {
     final c = AppPalette.of(context);
     final note = session.note;
     final mood = MoodX.fromScore(note.mood);
@@ -1565,32 +1827,39 @@ class _TitleBlock extends StatelessWidget {
         children: [
           LayoutBuilder(
             builder: (context, constraints) {
-              // 分屏半宽时把「体裁」让给日期与心情/天气，避免这一行挤出边界。
-              final compact = !mobile && constraints.maxWidth < 260;
+              final date = Text(
+                dateLabel(note.createdAt),
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontFamily: 'NotoSansSC',
+                  fontSize: 10,
+                  color: c.inkMuted,
+                  letterSpacing: 0.2,
+                ),
+              );
+              final kind = _KindMenu(session: session);
+              final moodMenu = _MoodMenu(session: session, mood: mood);
+              final weatherMenu = _WeatherMenu(
+                session: session,
+                weather: weather,
+              );
+              if (constraints.maxWidth < 360) {
+                return Wrap(
+                  spacing: 5,
+                  runSpacing: 4,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [kind, date, moodMenu, weatherMenu],
+                );
+              }
               return Row(
                 children: [
-                  if (!compact) ...[
-                    _KindMenu(session: session),
-                    const SizedBox(width: 8),
-                  ],
-                  // 日期在窄屏上可能很长（年月日 + 星期），让它自己收缩，
-                  // 别把心情/天气两个按钮挤出屏幕。
-                  Expanded(
-                    child: Text(
-                      dateLabel(note.createdAt),
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        fontFamily: 'NotoSansSC',
-                        fontSize: 10,
-                        color: c.inkMuted,
-                        letterSpacing: 0.2,
-                      ),
-                    ),
-                  ),
-                  _MoodMenu(session: session, mood: mood),
+                  kind,
+                  const SizedBox(width: 8),
+                  Expanded(child: date),
+                  moodMenu,
                   const SizedBox(width: 4),
-                  _WeatherMenu(session: session, weather: weather),
+                  weatherMenu,
                 ],
               );
             },
@@ -1624,56 +1893,53 @@ class _TitleBlock extends StatelessWidget {
             ),
           ),
           SizedBox(height: mobile ? 8 : 10),
-          Row(
-            children: [
-              Expanded(
-                child: Wrap(
-                  spacing: 5,
-                  runSpacing: 5,
-                  crossAxisAlignment: WrapCrossAlignment.center,
-                  children: [
-                    for (final tag in note.tags)
-                      TagChip(
-                        label: tag,
-                        onDelete: () {
-                          session.setTags(
-                            note.tags.where((t) => t != tag).toList(),
-                          );
-                        },
+          LayoutBuilder(
+            builder: (context, constraints) {
+              final tags = Wrap(
+                spacing: 5,
+                runSpacing: 5,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  for (final tag in note.tags)
+                    TagChip(
+                      label: tag,
+                      onDelete: () {
+                        session.setTags(
+                          note.tags.where((t) => t != tag).toList(),
+                        );
+                      },
+                    ),
+                  GestureDetector(
+                    onTap: () => _editTags(context, session),
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 8,
+                        vertical: 5,
                       ),
-                    GestureDetector(
-                      onTap: () => _editTags(context, session),
-                      child: Container(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 8,
-                          vertical: 5,
-                        ),
-                        decoration: BoxDecoration(
-                          borderRadius: BorderRadius.circular(7),
-                          border: Border.all(color: c.line),
-                        ),
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Icon(LucideIcons.plus, size: 10, color: c.inkMuted),
-                            const SizedBox(width: 3),
-                            Text(
-                              _t('标签'),
-                              style: TextStyle(
-                                fontFamily: 'NotoSansSC',
-                                fontSize: 10,
-                                color: c.inkMuted,
-                              ),
+                      decoration: BoxDecoration(
+                        borderRadius: BorderRadius.circular(7),
+                        border: Border.all(color: c.line),
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(LucideIcons.plus, size: 10, color: c.inkMuted),
+                          const SizedBox(width: 3),
+                          Text(
+                            _t('标签'),
+                            style: TextStyle(
+                              fontFamily: 'NotoSansSC',
+                              fontSize: 10,
+                              color: c.inkMuted,
                             ),
-                          ],
-                        ),
+                          ),
+                        ],
                       ),
                     ),
-                  ],
-                ),
-              ),
-              const SizedBox(width: 12),
-              AnimatedBuilder(
+                  ),
+                ],
+              );
+              final time = AnimatedBuilder(
                 animation: session,
                 builder: (context, _) => Tooltip(
                   message: _t('按实际动笔时间累计，停顿超过一分钟不计入'),
@@ -1686,8 +1952,21 @@ class _TitleBlock extends StatelessWidget {
                     ),
                   ),
                 ),
-              ),
-            ],
+              );
+              if (constraints.maxWidth < 360) {
+                return Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [tags, const SizedBox(height: 5), time],
+                );
+              }
+              return Row(
+                children: [
+                  Expanded(child: tags),
+                  const SizedBox(width: 12),
+                  Flexible(child: time),
+                ],
+              );
+            },
           ),
           SizedBox(height: mobile ? 14 : 20),
           Stack(
@@ -1945,28 +2224,42 @@ class _EditorFooter extends StatelessWidget {
   }
 }
 
+/// 保存失败横幅单独订阅状态，避免每次保存状态变化都重建整页。
+class _SaveErrorSlot extends StatelessWidget {
+  const _SaveErrorSlot({required this.session, required this.mobile});
+
+  final EditorSession session;
+  final bool mobile;
+
+  @override
+  Widget build(BuildContext context) {
+    return AnimatedBuilder(
+      animation: session,
+      builder: (context, _) => session.saveError == null
+          ? const SizedBox.shrink()
+          : _SaveErrorBanner(session: session, mobile: mobile),
+    );
+  }
+}
+
 /// 保存失败不是一行红字就够：给出重试、把全文复制走、另存为三个出口，
 /// 让用户至少不至于把刚写的东西弄丢。
 class _SaveErrorBanner extends StatelessWidget {
-  const _SaveErrorBanner({
-    required this.state,
-    required this.session,
-    required this.mobile,
-  });
+  const _SaveErrorBanner({required this.session, required this.mobile});
 
-  final AppState state;
   final EditorSession session;
   final bool mobile;
 
   String get _detail {
-    final raw =
-        (state.lastSaveError ?? '').replaceAll(RegExp(r'\s+'), ' ').trim();
+    final raw = (session.saveError ?? '')
+        .replaceAll(RegExp(r'\s+'), ' ')
+        .trim();
     if (raw.isEmpty) return _t('文件没有写进去，可能是磁盘空间或权限的问题。');
     return raw.length > 110 ? '${raw.substring(0, 110)}…' : raw;
   }
 
   String get _payload {
-    final title = session.note.title.trim();
+    final title = session.titleController.text.trim();
     final body = session.plainText;
     return title.isEmpty ? body : '$title\n\n$body';
   }
@@ -1979,9 +2272,11 @@ class _SaveErrorBanner extends StatelessWidget {
   }
 
   Future<void> _saveAs(BuildContext context) async {
-    final rawTitle = session.note.title.trim();
-    final safe = (rawTitle.isEmpty ? _t('无题') : rawTitle)
-        .replaceAll(RegExp(r'[\\/:*?"<>|]'), '_');
+    final rawTitle = session.titleController.text.trim();
+    final safe = (rawTitle.isEmpty ? _t('无题') : rawTitle).replaceAll(
+      RegExp(r'[\\/:*?"<>|]'),
+      '_',
+    );
     final location = await getSaveLocation(
       suggestedName: '$safe.txt',
       acceptedTypeGroups: [
@@ -2052,7 +2347,7 @@ class _SaveErrorBanner extends StatelessWidget {
             ),
           ),
           const SizedBox(width: 4),
-          _button(context, _t('重试'), () => state.saveNow()),
+          _button(context, _t('重试'), () => session.flush()),
           _button(context, _t('复制全文'), () => _copyAll(context)),
           if (!mobile) _button(context, _t('另存为…'), () => _saveAs(context)),
         ],

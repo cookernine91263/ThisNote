@@ -1,6 +1,7 @@
 import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:provider/provider.dart';
 import 'package:this_note/src/core/theme.dart';
@@ -59,7 +60,7 @@ void main() {
     await tester.enterText(find.byType(TextField), '设置');
     await tester.pump();
     // 输入框里也是「设置」，取最后一个（命令行）。
-    await tester.tap(find.text('设置').last);
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
     await tester.pumpAndSettle();
     expect(state.view, 'settings');
 
@@ -80,6 +81,25 @@ void main() {
     });
 
     await tester.pumpWidget(harness(state));
+    await tester.tap(find.text('open'));
+    await tester.pumpAndSettle();
+
+    // The operation group includes rows declared after the format group.
+    // Drive the selection by visual order, then execute that same row.
+    for (var i = 0; i < 45; i++) {
+      final selectedBold = find.ancestor(
+        of: find.text('加粗'),
+        matching: find.byWidgetPredicate(
+          (widget) => widget is Semantics && widget.properties.selected == true,
+        ),
+      );
+      if (selectedBold.evaluate().isNotEmpty) break;
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+      await tester.pump();
+    }
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.pumpAndSettle();
+    expect(state.session!.controller.getSelectionStyle().attributes, contains('bold'));
     await tester.tap(find.text('open'));
     await tester.pumpAndSettle();
 

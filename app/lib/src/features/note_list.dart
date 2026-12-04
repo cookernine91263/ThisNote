@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 import 'package:provider/provider.dart';
 
+import '../core/action_sheet.dart';
 import '../core/format.dart';
 import '../core/i18n.dart';
 import '../core/icons.dart';
@@ -23,10 +24,12 @@ class NoteListPanel extends StatefulWidget {
     this.width = 324,
     this.embedded = false,
     this.onCollapse,
+    this.active = true,
   });
 
   final double width;
   final bool embedded;
+  final bool active;
   final VoidCallback? onCollapse;
 
   @override
@@ -54,6 +57,7 @@ class _NoteListPanelState extends State<NoteListPanel> {
   final Map<String, GlobalKey> _cardKeys = {};
 
   Timer? _autoScrollTimer;
+  Timer? _dayTimer;
   double _autoScrollSpeed = 0;
   double _dragStartScroll = 0;
   Offset _dragGrabOffset = Offset.zero;
@@ -71,6 +75,7 @@ class _NoteListPanelState extends State<NoteListPanel> {
   @override
   void initState() {
     super.initState();
+    _scheduleDayRefresh();
     // 手机端从「搜索结果 → 打开笔记 → 返回」时列表会重建。
     // 把搜索框和关键词一起恢复，避免结果仍被过滤、搜索框却消失。
     final state = context.read<AppState>();
@@ -80,9 +85,20 @@ class _NoteListPanelState extends State<NoteListPanel> {
     }
   }
 
+  void _scheduleDayRefresh() {
+    final now = DateTime.now();
+    final tomorrow = DateTime(now.year, now.month, now.day + 1);
+    _dayTimer = Timer(tomorrow.difference(now), () {
+      if (!mounted) return;
+      setState(() => _groupedNotes = null);
+      _scheduleDayRefresh();
+    });
+  }
+
   @override
   void dispose() {
     _autoScrollTimer?.cancel();
+    _dayTimer?.cancel();
     _scrollCtrl.dispose();
     _searchCtrl.dispose();
     _searchFocus.dispose();
@@ -440,8 +456,8 @@ class _NoteListPanelState extends State<NoteListPanel> {
     if (!mounted) return;
     final state = context.read<AppState>();
     setState(() => _removingId = null);
-    await state.trashNote(meta.id);
-    if (!mounted) return;
+    final removed = await state.trashNote(meta.id, reopenTab: !widget.embedded);
+    if (!mounted || !_trashSucceeded(context, removed)) return;
     showToast(
       context,
       _t('已移到回收站'),
@@ -690,7 +706,7 @@ class _NoteListPanelState extends State<NoteListPanel> {
         ? await showMenu<String>(
             context: context,
             color: c.surface,
-            position: RelativeRect.fromLTRB(at.dx, at.dy, at.dx, at.dy),
+            position: _menuPosition(context, at),
             items: [
               PopupMenuItem(
                 value: 'pin',
@@ -720,12 +736,9 @@ class _NoteListPanelState extends State<NoteListPanel> {
               ),
             ],
           )
-        : await showModalBottomSheet<String>(
-            context: context,
-            backgroundColor: c.surface,
-            showDragHandle: true,
-            builder: (context) => SafeArea(
-              top: false,
+        : await showActionSheet<String>(
+            context,
+            builder: (context) => SingleChildScrollView(
               child: Column(
                 mainAxisSize: MainAxisSize.min,
                 crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -966,9 +979,12 @@ class _NoteListPanelState extends State<NoteListPanel> {
     }
     final ids = notes.map((n) => n.id).toList();
     final folderIds = folders.map((f) => f.id).toList();
+    if (ids.isNotEmpty) {
+      final removed = await state.trashMany(ids, reopenTab: !widget.embedded);
+      if (!mounted || !_trashSucceeded(context, removed)) return;
+    }
     _exitSelecting();
     if (folderIds.isNotEmpty) await state.deleteFolders(folderIds);
-    if (ids.isNotEmpty) await state.trashMany(ids);
     if (!mounted) return;
     showToast(
       context,
@@ -987,19 +1003,21 @@ class _NoteListPanelState extends State<NoteListPanel> {
   @override
   Widget build(BuildContext context) {
     final state = context.read<AppState>();
-    context.select<AppState,
-        (String, String?, String?, String, String, String?, int, int, int, String)>(
+    context.select<
+      AppState,
+      (String, String?, String?, String, String?, int, int, int, String, Object?)
+    >(
       (value) => (
         value.view,
         value.tagFilter,
         value.folderFilter,
-        value.query,
         value.sort,
         value.current?.id,
         value.dataRevision,
         value.foldersRevision,
         value.selectedDay?.millisecondsSinceEpoch ?? 0,
         value.filterQuery,
+        value.view == 'search' ? value.searchRevision : null,
       ),
     );
     final c = AppPalette.of(context);
@@ -1032,6 +1050,14 @@ class _NoteListPanelState extends State<NoteListPanel> {
       'calendar' => _t('日历'),
       _ => _t('笔记'),
     };
+    final path = <String>[];
+    var folder = state.folderById(state.folderFilter);
+    final visited = <String>{};
+    while (folder != null && visited.add(folder.id)) {
+      path.add(folder.name);
+      folder = state.folderById(folder.parentId);
+    }
+    final breadcrumb = [_t('全部'), ...path.reversed].join(' / ');
     final subtitle = switch (state.view) {
       'today' => dateLabel(DateTime.now()),
       'time' => _t('按日期翻看写过的字'),
@@ -1043,7 +1069,7 @@ class _NoteListPanelState extends State<NoteListPanel> {
       'search' => _t('搜索标题、正文与标签'),
       'all' => state.folderFilter == null
           ? _t('所有写下的日子')
-          : _t('文件夹里的文字'),
+          : path.isEmpty ? _t('未分类') : breadcrumb,
       _ => '',
     };
     final notes = state.visibleNotes;
@@ -1141,6 +1167,7 @@ class _NoteListPanelState extends State<NoteListPanel> {
           )
         : listBody;
 
+    final showSort = !_searching && (state.view == 'all' || state.view == 'time');
     final content = Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -1232,36 +1259,15 @@ class _NoteListPanelState extends State<NoteListPanel> {
                         ],
                       ),
                     ),
-                    if (state.view == 'today')
-                      SoftIconButton(
-                        icon: LucideIcons.library,
-                        tooltip: _t('全部笔记'),
-                        size: 30,
-                        onPressed: () => state.setView('all'),
-                      ),
                     SoftIconButton(
                       icon: _searching ? LucideIcons.x : LucideIcons.search,
                       tooltip: _t('搜索'),
-                      size: 30,
+                      size: widget.embedded ? 44 : 30,
                       active: _searching,
                       onPressed: _toggleSearch,
                     ),
-                    if (state.view == 'all') ...[
-                      const SizedBox(width: 2),
-                      SoftIconButton(
-                        icon: LucideIcons.folderPlus,
-                        tooltip: _t('新建文件夹'),
-                        size: 30,
-                        onPressed: () => _createFolder(
-                          state.folderFilter == null ||
-                                  state.folderFilter == '__unfiled__'
-                              ? null
-                              : state.folderFilter,
-                        ),
-                      ),
-                    ],
                     const SizedBox(width: 2),
-                    if (state.view != 'trash') ...[
+                    if (!showSort && state.view != 'trash' && !widget.embedded) ...[
                       SoftIconButton(
                         icon: LucideIcons.listChecks,
                         tooltip: _t('多选'),
@@ -1273,7 +1279,8 @@ class _NoteListPanelState extends State<NoteListPanel> {
                     SoftIconButton(
                       icon: LucideIcons.plus,
                       tooltip: _t('新建（Ctrl N）'),
-                      size: 30,
+                      size: widget.embedded ? 44 : 30,
+                      color: c.accent,
                       onPressed: () => showNewNoteSheet(context),
                     ),
                     if (widget.embedded) ...[
@@ -1281,7 +1288,7 @@ class _NoteListPanelState extends State<NoteListPanel> {
                       SoftIconButton(
                         icon: LucideIcons.ellipsisVertical,
                         tooltip: _t('更多'),
-                        size: 30,
+                        size: 44,
                         onPressed: () => _showMobileMenu(context, state),
                       ),
                     ],
@@ -1297,7 +1304,7 @@ class _NoteListPanelState extends State<NoteListPanel> {
                   ],
                 ),
               AnimatedSize(
-                duration: Motion.base,
+                duration: Motion.durationOf(context, Motion.base),
                 curve: Motion.spring,
                 alignment: Alignment.topCenter,
                 child: _searching
@@ -1382,51 +1389,75 @@ class _NoteListPanelState extends State<NoteListPanel> {
               ],
             ),
           ),
-        if (!_searching && (state.view == 'all' || state.view == 'time'))
+        if (showSort)
           Padding(
             padding: const EdgeInsets.fromLTRB(18, 0, 12, 8),
-            child: SingleChildScrollView(
-              scrollDirection: Axis.horizontal,
-              child: Row(
-                children: [
-                  for (final s in [
-                    ('updated', _t('最近')),
-                    ('created', _t('创建')),
-                    ('title', _t('标题')),
-                    ('words', _t('字数')),
-                    ('manual', _t('手动')),
-                  ])
-                    Padding(
-                      padding: const EdgeInsets.only(right: 2),
-                      child: GestureDetector(
-                        onTap: () => state.setSort(s.$1),
-                        child: AnimatedContainer(
-                          duration: Motion.fast,
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 8,
-                            vertical: 4,
-                          ),
-                          decoration: BoxDecoration(
-                            color: state.sort == s.$1
-                                ? c.ink
-                                : Colors.transparent,
-                            borderRadius: BorderRadius.circular(6),
-                          ),
-                          child: Text(
-                            s.$2,
-                            maxLines: 1,
-                            style: TextStyle(
-                              fontFamily: 'NotoSansSC',
-                              fontSize: 10.5,
-                              color:
-                                  state.sort == s.$1 ? c.paper : c.inkMuted,
+            child: Row(
+              children: [
+                Expanded(
+                  child: SingleChildScrollView(
+                    scrollDirection: Axis.horizontal,
+                    child: Row(
+                      children: [
+                        for (final s in [
+                          ('updated', _t('最近')),
+                          ('created', _t('创建')),
+                          ('title', _t('标题')),
+                          ('words', _t('字数')),
+                          ('manual', _t('手动')),
+                        ])
+                          Padding(
+                            padding: const EdgeInsets.only(right: 2),
+                            child: GestureDetector(
+                              onTap: () => state.setSort(s.$1),
+                              child: AnimatedContainer(
+                                duration: Motion.fast,
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 8,
+                                  vertical: 4,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: state.sort == s.$1
+                                      ? c.inverseSurface
+                                      : Colors.transparent,
+                                  borderRadius: BorderRadius.circular(6),
+                                ),
+                                child: Text(
+                                  s.$2,
+                                  maxLines: 1,
+                                  style: TextStyle(
+                                    fontFamily: 'NotoSansSC',
+                                    fontSize: 10.5,
+                                    color: state.sort == s.$1
+                                        ? c.onInverseSurface
+                                        : c.inkMuted,
+                                  ),
+                                ),
+                              ),
                             ),
                           ),
-                        ),
+                      ],
+                    ),
+                  ),
+                ),
+                if (!widget.embedded) ...[
+                  if (state.view == 'all')
+                    SoftIconButton(
+                      icon: LucideIcons.folderPlus,
+                      tooltip: _t('新建文件夹'),
+                      size: 26,
+                      onPressed: () => _createFolder(
+                        state.folderById(state.folderFilter)?.id,
                       ),
                     ),
+                  SoftIconButton(
+                    icon: LucideIcons.listChecks,
+                    tooltip: _t('多选'),
+                    size: 26,
+                    onPressed: _startSelecting,
+                  ),
                 ],
-              ),
+              ],
             ),
           ),
         if (state.view == 'all' &&
@@ -1435,35 +1466,21 @@ class _NoteListPanelState extends State<NoteListPanel> {
           _dropOutStrip(state),
         Expanded(
           child: AnimatedSwitcher(
-            key: ValueKey(
-              'list-${state.view}-${state.folderFilter}-${state.tagFilter}',
-            ),
-            duration: const Duration(milliseconds: 250),
-            switchInCurve: Curves.easeOutCubic,
-            layoutBuilder: (current, previous) {
-              return ClipRect(
-                child: Stack(
-                  fit: StackFit.expand,
-                  children: [...previous, ?current],
-                ),
-              );
-            },
-            transitionBuilder: (child, animation) {
-              final outgoing = animation.status == AnimationStatus.reverse;
-              return SlideTransition(
-                position:
-                    Tween<Offset>(
-                      begin: Offset(outgoing ? -0.085 : 0.085, 0),
-                      end: Offset.zero,
-                    ).animate(
-                      CurvedAnimation(
-                        parent: animation,
-                        curve: Curves.easeOutCubic,
-                      ),
-                    ),
+            duration: MediaQuery.disableAnimationsOf(context)
+                ? Duration.zero
+                : Motion.fast,
+            switchInCurve: Motion.enter,
+            layoutBuilder: (current, _) => current ?? const SizedBox.shrink(),
+            transitionBuilder: (child, animation) => FadeTransition(
+              opacity: animation,
+              child: SlideTransition(
+                position: Tween(
+                  begin: const Offset(0, 0.025),
+                  end: Offset.zero,
+                ).animate(animation),
                 child: child,
-              );
-            },
+              ),
+            ),
             child: KeyedSubtree(
               key: ValueKey(
                 'list-inner-${state.view}-${state.folderFilter}-${state.tagFilter}',
@@ -1508,7 +1525,7 @@ class _NoteListPanelState extends State<NoteListPanel> {
               children: [
                 Text(
                   I18n.count(
-                    state.notes.where((e) => !e.isTrashed).length,
+                    state.activeNoteCount,
                     '篇',
                     'note',
                   ),
@@ -1549,9 +1566,9 @@ class _NoteListPanelState extends State<NoteListPanel> {
 
     // 返回键先收搜索框/多选，再交给系统退出应用。
     final scoped = PopScope(
-      canPop: !_searching && !_selecting,
+      canPop: !widget.active || (!_searching && !_selecting),
       onPopInvokedWithResult: (didPop, _) {
-        if (didPop) return;
+        if (didPop || !widget.active) return;
         if (_selecting) {
           _exitSelecting();
         } else if (_searching) {
@@ -1633,9 +1650,20 @@ class _NoteListPanelState extends State<NoteListPanel> {
     );
   }
 
+  List<NoteMeta>? _groupedNotes;
+  (String, AppLang)? _groupedScope;
+  List<Object> _groupedEntries = const [];
+
   List<Object> _entries(AppState state) {
     if (state.view == 'all') return state.listEntries;
-    return _grouped(state, state.visibleNotes);
+    final notes = state.visibleNotes;
+    final scope = (state.view, I18n.lang);
+    if (!identical(notes, _groupedNotes) || scope != _groupedScope) {
+      _groupedNotes = notes;
+      _groupedScope = scope;
+      _groupedEntries = _grouped(state, notes);
+    }
+    return _groupedEntries;
   }
 
   /// 在文件夹里拖动时出现的「移出到上一层」投放条。
@@ -1835,16 +1863,15 @@ class _NoteListPanelState extends State<NoteListPanel> {
     if (!widget.embedded) {
       return Padding(
         padding: const EdgeInsets.fromLTRB(16, 2, 16, 9),
-        child: Row(
+        child: Wrap(
+          spacing: 5,
+          runSpacing: 5,
           children: [
             for (final item in items)
-              Padding(
-                padding: const EdgeInsets.only(right: 5),
-                child: _ScopePill(
-                  label: item.label,
-                  selected: state.view == item.view,
-                  onTap: () => state.setView(item.view),
-                ),
+              _ScopePill(
+                label: item.label,
+                selected: state.view == item.view,
+                onTap: () => state.setView(item.view),
               ),
           ],
         ),
@@ -1869,154 +1896,37 @@ class _NoteListPanelState extends State<NoteListPanel> {
   }
 
   Future<void> _showMobileMenu(BuildContext context, AppState state) async {
-    final c = AppPalette.of(context);
-    final action = await showModalBottomSheet<String>(
-      context: context,
-      isScrollControlled: true,
-      backgroundColor: c.surface,
-      showDragHandle: true,
-      builder: (context) => SafeArea(
-        top: false,
-        child: ConstrainedBox(
-          constraints: BoxConstraints(
-            maxHeight: MediaQuery.sizeOf(context).height * 0.78,
+    final action = await showActionSheet<String>(
+      context,
+      builder: (sheetContext) => ListView(
+        shrinkWrap: true,
+        padding: const EdgeInsets.only(bottom: 8),
+        children: [
+          _MobileMenuRow(
+            icon: LucideIcons.folderPlus,
+            label: _t('新建文件夹'),
+            onTap: () => Navigator.of(sheetContext).pop('folder'),
           ),
-          child: SingleChildScrollView(
-            padding: const EdgeInsets.only(bottom: 6),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-            Padding(
-              padding: const EdgeInsets.fromLTRB(22, 0, 22, 6),
-              child: Text(
-                '${I18n.count(state.activeNotes.length, '篇', 'note')} · '
-                '${I18n.count(state.totalWords, '字', 'word')}',
-                style: TextStyle(
-                  fontFamily: 'NotoSansSC',
-                  fontSize: 10,
-                  color: c.inkMuted,
-                ),
-              ),
-            ),
+          if (state.view != 'trash')
             _MobileMenuRow(
-              icon: LucideIcons.library,
-              label: _t('全部笔记'),
-              onTap: () => Navigator.of(context).pop('all'),
+              icon: LucideIcons.listChecks,
+              label: _t('多选'),
+              onTap: () => Navigator.of(sheetContext).pop('select'),
             ),
-            _MobileMenuRow(
-              icon: LucideIcons.clock,
-              label: _t('时间'),
-              onTap: () => Navigator.of(context).pop('time'),
-            ),
-            _MobileMenuRow(
-              icon: LucideIcons.heart,
-              label: _t('收藏'),
-              onTap: () => Navigator.of(context).pop('favorites'),
-            ),
-            _MobileMenuRow(
-              icon: LucideIcons.tag,
-              label: _t('标签'),
-              onTap: () => Navigator.of(context).pop('tags'),
-            ),
-            _MobileMenuRow(
-              icon: LucideIcons.folderPlus,
-              label: _t('新建文件夹'),
-              onTap: () => Navigator.of(context).pop('folder'),
-            ),
-            if (state.view != 'trash')
-              _MobileMenuRow(
-                icon: LucideIcons.listChecks,
-                label: _t('多选'),
-                onTap: () => Navigator.of(context).pop('multi'),
-              ),
-            _MobileMenuRow(
-              icon: LucideIcons.recycle,
-              label: _t('回收站'),
-              hint: state.trashedNotes.isEmpty
-                  ? null
-                  : '${state.trashedNotes.length}',
-              onTap: () => Navigator.of(context).pop('trash'),
-            ),
-            _MobileMenuRow(
-              icon: LucideIcons.command,
-              label: _t('命令面板'),
-              hint: 'Ctrl K',
-              onTap: () => Navigator.of(context).pop('palette'),
-            ),
-            _MobileMenuRow(
-              icon: LucideIcons.search,
-              label: _t('搜索'),
-              onTap: () => Navigator.of(context).pop('search'),
-            ),
-            _MobileMenuRow(
-              icon: LucideIcons.chartNoAxesColumn,
-              label: _t('写作统计'),
-              onTap: () => Navigator.of(context).pop('stats'),
-            ),
-            _MobileMenuRow(
-              icon: LucideIcons.settings,
-              label: _t('设置'),
-              onTap: () => Navigator.of(context).pop('settings'),
-            ),
-            _MobileMenuRow(
-              icon: LucideIcons.plus,
-              label: _t('新建笔记'),
-              onTap: () => Navigator.of(context).pop('new'),
-            ),
-            Padding(
-              padding: const EdgeInsets.fromLTRB(22, 10, 22, 14),
-              child: Text(
-                _t('长按卡片可拖动排序，拖到上下边缘会自动滚动'),
-                style: TextStyle(
-                  fontFamily: 'NotoSansSC',
-                  fontSize: 9.5,
-                  color: c.inkMuted,
-                ),
-              ),
-            ),
-              ],
-            ),
+          _MobileMenuRow(
+            icon: LucideIcons.command,
+            label: _t('命令面板'),
+            onTap: () => Navigator.of(sheetContext).pop('palette'),
           ),
-        ),
+        ],
       ),
     );
-    if (action == null || !context.mounted) return;
-    switch (action) {
-      case 'all':
-        state.setView('all');
-        break;
-      case 'time':
-        state.setView('time');
-        break;
-      case 'tags':
-        state.setView('tags');
-        break;
-      case 'trash':
-        state.setView('trash');
-        break;
-      case 'folder':
-        await _createFolder(null);
-        break;
-      case 'multi':
-        _startSelecting();
-        break;
-      case 'palette':
-        showCommandPalette(context);
-        break;
-      case 'search':
-        if (!_searching) _toggleSearch();
-        break;
-      case 'stats':
-        state.setView('stats');
-        break;
-      case 'settings':
-        state.setView('settings');
-        break;
-      case 'new':
-        showNewNoteSheet(context);
-        break;
+    if (!context.mounted) return;
+    if (action == 'folder') {
+      await _createFolder(state.folderById(state.folderFilter)?.id);
     }
+    if (action == 'select') _startSelecting();
+    if (action == 'palette' && context.mounted) showCommandPalette(context);
   }
 
   Widget _empty(BuildContext context, AppState state) {
@@ -2833,9 +2743,9 @@ class _NoteCardState extends State<NoteCard> {
       builder: (context, constraints) {
         final state = context.read<AppState>();
         final wide = MediaQuery.sizeOf(context).width >= 900;
-        final query = state.query.trim();
+        final query = state.filterQuery.trim();
         final snippet = widget.view == 'search' && query.isNotEmpty
-            ? searchSnippet(state.noteText(meta.id), query)
+            ? state.searchSnippetFor(meta.id, query)
             : null;
         final desktop = const {
           TargetPlatform.windows,
@@ -2983,8 +2893,8 @@ class _NoteCardState extends State<NoteCard> {
               }
               return false;
             }
-            await state.trashNote(meta.id);
-            if (context.mounted) {
+            final removed = await state.trashNote(meta.id, reopenTab: false);
+            if (context.mounted && _trashSucceeded(context, removed)) {
               showToast(
                 context,
                 _t('已移到回收站'),
@@ -3041,12 +2951,7 @@ class _NoteCardState extends State<NoteCard> {
     final c = AppPalette.of(context);
     showMenu<String>(
       context: context,
-      position: RelativeRect.fromLTRB(
-        position.dx,
-        position.dy,
-        position.dx,
-        position.dy,
-      ),
+      position: _menuPosition(context, position),
       color: c.surface,
       items: [
         PopupMenuItem(
@@ -3084,12 +2989,9 @@ class _NoteCardState extends State<NoteCard> {
     NoteMeta meta,
   ) async {
     final c = AppPalette.of(context);
-    final action = await showModalBottomSheet<String>(
-      context: context,
-      backgroundColor: c.surface,
-      showDragHandle: true,
-      builder: (context) => SafeArea(
-        top: false,
+    final action = await showActionSheet<String>(
+      context,
+      builder: (context) => SingleChildScrollView(
         child: Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -3233,8 +3135,7 @@ class _NoteCardState extends State<NoteCard> {
         }
         break;
       case 'export':
-        await state.openNote(meta.id);
-        if (context.mounted) await showExportSheet(context);
+        await showExportSheet(context, noteId: meta.id);
         break;
     }
   }
@@ -3572,55 +3473,41 @@ class _ScopeChip extends StatelessWidget {
   }
 }
 
+RelativeRect _menuPosition(BuildContext context, Offset global) {
+  final overlay =
+      Navigator.of(context).overlay!.context.findRenderObject()! as RenderBox;
+  return RelativeRect.fromSize(
+    overlay.globalToLocal(global) & Size.zero,
+    overlay.size,
+  );
+}
+
+bool _trashSucceeded(BuildContext context, bool removed) {
+  if (!removed) {
+    showToast(context, _t('未能移到回收站，请重试'), icon: LucideIcons.alertCircle);
+  }
+  return removed;
+}
+
 class _MobileMenuRow extends StatelessWidget {
   const _MobileMenuRow({
     required this.icon,
     required this.label,
     required this.onTap,
-    this.hint,
   });
 
   final IconData icon;
   final String label;
   final VoidCallback onTap;
-  final String? hint;
 
   @override
   Widget build(BuildContext context) {
-    final c = AppPalette.of(context);
-    return GestureDetector(
-      behavior: HitTestBehavior.opaque,
+    final palette = AppPalette.of(context);
+    return ListTile(
+      leading: Icon(icon, size: 18, color: palette.inkMuted),
+      title: Text(label, style: TextStyle(color: palette.ink)),
+      visualDensity: VisualDensity.compact,
       onTap: onTap,
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 22, vertical: 12),
-        child: Row(
-          children: [
-            Icon(icon, size: 16, color: c.inkMuted),
-            const SizedBox(width: 14),
-            Expanded(
-              child: Text(
-                label,
-                style: TextStyle(
-                  fontFamily: 'NotoSansSC',
-                  fontSize: 13,
-                  color: c.ink,
-                ),
-              ),
-            ),
-            if (hint != null)
-              Text(
-                hint!,
-                style: TextStyle(
-                  fontFamily: 'NotoSansSC',
-                  fontSize: 10,
-                  color: c.inkMuted,
-                ),
-              ),
-            const SizedBox(width: 6),
-            Icon(LucideIcons.chevronRight, size: 14, color: c.inkMuted),
-          ],
-        ),
-      ),
     );
   }
 }
@@ -3755,6 +3642,7 @@ const Map<String, String> _en = <String, String>{
   // 回收站预览
   '（空）': '(empty)',
   '已恢复': 'Restored',
+  '未能移到回收站，请重试': 'Could not move to Trash. Try again.',
   '已移到回收站': 'Moved to Trash',
   '撤销': 'Undo',
 };

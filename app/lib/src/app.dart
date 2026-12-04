@@ -1,11 +1,16 @@
+import 'dart:async';
+import 'dart:io';
+
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:provider/provider.dart';
 
+import 'core/brand_icon.dart';
 import 'core/theme.dart';
 import 'core/i18n.dart';
+import 'core/motion.dart';
 import 'core/theme_reveal.dart';
 import 'features/lock_screen.dart';
 import 'features/onboarding.dart';
@@ -20,12 +25,13 @@ class ThisNoteApp extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final config = context.select<AppState,
-        (ThemeMode, String, double, String)>(
+        (ThemeMode, String, double, String, bool)>(
       (state) => (
         state.settings.themeMode,
         state.settings.language,
         state.settings.uiScale,
         state.settings.accent,
+        state.ready,
       ),
     );
     final lang = AppLang.fromCode(config.$2);
@@ -52,7 +58,9 @@ class ThisNoteApp extends StatelessWidget {
           // 圆孔揭示自己负责这次过渡；再叠一层颜色渐变，
           // 圆孔边缘就会透出还没稳定的颜色。
           themeAnimationDuration:
-              revealing ? Duration.zero : kThemeAnimationDuration,
+              revealing || MediaQuery.maybeDisableAnimationsOf(context) == true
+                  ? Duration.zero
+                  : Motion.base,
           locale: lang.locale,
           supportedLocales: const [Locale('zh', 'CN'), Locale('en', 'US')],
           localizationsDelegates: GlobalMaterialLocalizations.delegates,
@@ -61,7 +69,9 @@ class ThisNoteApp extends StatelessWidget {
             final media = MediaQuery.of(context);
             return MediaQuery(
               data: media.copyWith(
-                textScaler: TextScaler.linear(scale),
+                textScaler: scale == 1
+                    ? media.textScaler
+                    : _AppTextScaler(media.textScaler, scale),
               ),
               child: AnnotatedRegion<SystemUiOverlayStyle>(
                 value: SystemUiOverlayStyle(
@@ -79,7 +89,10 @@ class ThisNoteApp extends StatelessWidget {
                 child: Stack(
                   fit: StackFit.expand,
                   children: [
-                    child!,
+                    if (Platform.isWindows || Platform.isAndroid)
+                      _NativeIconSync(ready: config.$5, child: child!)
+                    else
+                      child!,
                     ThemeReveal.overlay(),
                   ],
                 ),
@@ -91,6 +104,64 @@ class ThisNoteApp extends StatelessWidget {
       ),
     );
   }
+}
+
+class _NativeIconSync extends StatefulWidget {
+  const _NativeIconSync({required this.ready, required this.child});
+
+  final bool ready;
+  final Widget child;
+
+  @override
+  State<_NativeIconSync> createState() => _NativeIconSyncState();
+}
+
+class _NativeIconSyncState extends State<_NativeIconSync> {
+  static const _channel = MethodChannel('thisnote/brand');
+  Brightness? _brightness;
+
+  @override
+  Widget build(BuildContext context) {
+    final brightness = Theme.of(context).brightness;
+    // Wait for saved settings before switching the system-facing icon.
+    if (widget.ready && _brightness != brightness) {
+      _brightness = brightness;
+      unawaited(_updateIcon(brightness));
+    }
+    return widget.child;
+  }
+
+  Future<void> _updateIcon(Brightness brightness) async {
+    try {
+      await _channel.invokeMethod<void>('setDark', brightness == Brightness.dark);
+    } on MissingPluginException {
+      // Widget tests run without the native host.
+    } on PlatformException catch (error) {
+      debugPrint('Could not update the ThisNote icon: ${error.message}');
+    }
+  }
+}
+
+class _AppTextScaler extends TextScaler {
+  const _AppTextScaler(this.system, this.preference);
+
+  final TextScaler system;
+  final double preference;
+
+  @override
+  double scale(double fontSize) => system.scale(fontSize) * preference;
+
+  @override
+  double get textScaleFactor => scale(14) / 14;
+
+  @override
+  bool operator ==(Object other) =>
+      other is _AppTextScaler &&
+      other.system == system &&
+      other.preference == preference;
+
+  @override
+  int get hashCode => Object.hash(system, preference);
 }
 
 class _AppGate extends StatelessWidget {
@@ -135,7 +206,7 @@ class _StartupErrorScreen extends StatelessWidget {
             child: Column(
               mainAxisSize: MainAxisSize.min,
               children: [
-                const Seal(size: 44, radius: 12),
+                const BrandIcon(size: 44),
                 const SizedBox(height: 18),
                 Text(
                   tr('暂时打不开这张纸'),
@@ -203,4 +274,3 @@ class _AppScrollBehavior extends MaterialScrollBehavior {
   ) =>
       child;
 }
-

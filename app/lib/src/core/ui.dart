@@ -145,6 +145,13 @@ class _HoverBuilderState extends State<HoverBuilder>
     value: 0,
   );
 
+  /// 指针此刻是否在组件上。
+  ///
+  /// 以前这里传的是「动画是否过半」，于是鼠标移开后按钮要先愣 80ms 才开始变，
+  /// 移开的和移入的两个按钮会在同一时刻一起动，看着就像两个都在闪。
+  /// 现在布尔值立刻反映指针状态，渐变交给调用方自己的动画去做。
+  bool _inside = false;
+
   @override
   void dispose() {
     _c.dispose();
@@ -155,12 +162,25 @@ class _HoverBuilderState extends State<HoverBuilder>
   Widget build(BuildContext context) {
     return MouseRegion(
       cursor: widget.cursor,
-      onEnter: (_) => _c.forward(),
-      onExit: (_) => _c.reverse(),
+      onEnter: (_) {
+        _inside = true;
+        if (MediaQuery.disableAnimationsOf(context)) {
+          _c.value = 1;
+        } else {
+          _c.forward();
+        }
+      },
+      onExit: (_) {
+        _inside = false;
+        if (MediaQuery.disableAnimationsOf(context)) {
+          _c.value = 0;
+        } else {
+          _c.reverse();
+        }
+      },
       child: AnimatedBuilder(
         animation: _c,
-        builder: (context, _) =>
-            widget.builder(context, _c.value > 0.5, _c.value),
+        builder: (context, _) => widget.builder(context, _inside, _c.value),
       ),
     );
   }
@@ -212,17 +232,19 @@ class SoftIconButton extends StatelessWidget {
     );
     return Tooltip(
       message: tooltip ?? '',
+      excludeFromSemantics: true,
       child: Semantics(
         button: true,
+        enabled: onPressed != null,
+        selected: active,
         label: tooltip,
-        onTap: onPressed,
-        child: GestureDetector(
-          onTap: onPressed,
-          behavior: HitTestBehavior.opaque,
-          child: MouseRegion(
-            cursor: onPressed == null
-                ? SystemMouseCursors.basic
-                : SystemMouseCursors.click,
+        child: Material(
+          type: MaterialType.transparency,
+          child: InkWell(
+            onTap: onPressed,
+            borderRadius: BorderRadius.circular(size * 0.3),
+            focusColor: c.accent.withValues(alpha: 0.24),
+            splashFactory: NoSplash.splashFactory,
             child: Opacity(
               opacity: onPressed == null ? 0.38 : 1,
               child: button,
@@ -365,7 +387,7 @@ class SectionLabel extends StatelessWidget {
           Expanded(
             child: Text(
               text,
-              maxLines: 1,
+              maxLines: 2,
               overflow: TextOverflow.ellipsis,
               style: TextStyle(
                 fontFamily: 'NotoSansSC',
@@ -376,7 +398,11 @@ class SectionLabel extends StatelessWidget {
               ),
             ),
           ),
-          ?trailing,
+          if (trailing case final label?)
+            Flexible(
+              flex: 2,
+              child: Align(alignment: Alignment.centerRight, child: label),
+            ),
         ],
       ),
     );
@@ -580,8 +606,9 @@ Future<void> showToast(
   String? actionLabel,
   VoidCallback? onAction,
   Duration? duration,
+  OverlayState? targetOverlay,
 }) async {
-  final overlay = Overlay.maybeOf(context, rootOverlay: true);
+  final overlay = targetOverlay ?? Overlay.maybeOf(context, rootOverlay: true);
   if (overlay == null) return;
   final media = MediaQuery.maybeOf(context);
   final compact = (media?.size.width ?? 1200) < 900;

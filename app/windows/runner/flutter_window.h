@@ -33,6 +33,7 @@ class FlutterWindow : public Win32Window {
   static LRESULT CALLBACK ChildWndProc(HWND window, UINT message,
                                        WPARAM wparam, LPARAM lparam);
   void HandleDroppedFiles(HDROP drop);
+  bool SetWindowIcon(bool dark);
 
   // The project to run.
   flutter::DartProject project_;
@@ -42,6 +43,10 @@ class FlutterWindow : public Win32Window {
 
   std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>>
       drop_channel_;
+  std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>>
+      brand_channel_;
+  HICON large_icon_ = nullptr;
+  HICON small_icon_ = nullptr;
   WNDPROC original_child_proc_ = nullptr;
   HWND child_hwnd_ = nullptr;
 };

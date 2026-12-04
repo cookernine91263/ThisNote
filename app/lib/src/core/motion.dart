@@ -2,11 +2,14 @@ import 'package:flutter/material.dart';
 
 /// 全站动效语言：短、克制、有回弹，但不喧宾夺主。
 class Motion {
-  static const fast = Duration(milliseconds: 160);
-  static const base = Duration(milliseconds: 260);
+  static const fast = Duration(milliseconds: 120);
+  static const base = Duration(milliseconds: 180);
   static const slow = Duration(milliseconds: 440);
-  static const page = Duration(milliseconds: 520);
+  static const page = Duration(milliseconds: 180);
   static const breathe = Duration(milliseconds: 2400);
+
+  static Duration durationOf(BuildContext context, Duration duration) =>
+      MediaQuery.disableAnimationsOf(context) ? Duration.zero : duration;
 
   static const enter = Curves.easeOutCubic;
   static const exit = Curves.easeInCubic;
@@ -22,6 +25,7 @@ class Reveal extends StatelessWidget {
     this.delay = Duration.zero,
     this.duration = Motion.page,
     this.offset = 14,
+    this.fade = true,
   });
 
   final Widget child;
@@ -29,8 +33,12 @@ class Reveal extends StatelessWidget {
   final Duration duration;
   final double offset;
 
+  /// 外层已经在做淡入淡出时关掉它，只留上浮，避免两层透明度相乘把画面压暗。
+  final bool fade;
+
   @override
   Widget build(BuildContext context) {
+    if (MediaQuery.disableAnimationsOf(context)) return child;
     return TweenAnimationBuilder<double>(
       tween: Tween(begin: 0, end: 1),
       duration: duration + delay,
@@ -40,7 +48,7 @@ class Reveal extends StatelessWidget {
         curve: Motion.enter,
       ),
       builder: (context, t, child) => Opacity(
-        opacity: t.clamp(0, 1),
+        opacity: fade ? t.clamp(0, 1) : 1,
         child: Transform.translate(
           offset: Offset(0, (1 - t) * offset),
           child: child,
@@ -68,6 +76,7 @@ class RollingNumber extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    if (MediaQuery.disableAnimationsOf(context)) return Text('$value$suffix', style: style);
     return TweenAnimationBuilder<double>(
       tween: Tween(begin: 0, end: value.toDouble()),
       duration: duration,
@@ -104,22 +113,32 @@ class _BreathingDotState extends State<BreathingDot>
     duration: Motion.breathe,
   );
 
+  late final _opacity = Tween<double>(begin: 0.35, end: 0.95)
+      .chain(CurveTween(curve: Curves.easeInOut))
+      .animate(_c);
+  bool _animated = false;
+
   @override
-  void initState() {
-    super.initState();
-    if (widget.active) _c.repeat(reverse: true);
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _syncAnimation();
+  }
+
+  void _syncAnimation() {
+    final animate = widget.active && !MediaQuery.disableAnimationsOf(context);
+    if (_animated == animate) return;
+    _animated = animate;
+    if (animate) {
+      _c.repeat(reverse: true);
+    } else {
+      _c.stop();
+    }
   }
 
   @override
   void didUpdateWidget(covariant BreathingDot oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (widget.active != oldWidget.active) {
-      if (widget.active) {
-        _c.repeat(reverse: true);
-      } else {
-        _c.stop();
-      }
-    }
+    _syncAnimation();
   }
 
   @override
@@ -131,11 +150,7 @@ class _BreathingDotState extends State<BreathingDot>
   @override
   Widget build(BuildContext context) {
     return FadeTransition(
-      opacity: widget.active
-          ? Tween(begin: 0.35, end: 0.95).animate(
-              CurvedAnimation(parent: _c, curve: Curves.easeInOut),
-            )
-          : const AlwaysStoppedAnimation(1),
+      opacity: _animated ? _opacity : const AlwaysStoppedAnimation(1),
       child: Container(
         width: widget.size,
         height: widget.size,

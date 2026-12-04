@@ -62,6 +62,7 @@ void main() {
       'tags',
       'trash',
       'search',
+      'board',
       'calendar',
       'stats',
       'settings',

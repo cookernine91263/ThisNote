@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 import 'package:provider/provider.dart';
 
+import '../core/brand_icon.dart';
 import '../core/format.dart';
 import '../core/i18n.dart';
 import '../core/icons.dart';
@@ -13,7 +14,6 @@ import '../core/ui.dart';
 import '../data/models.dart';
 import '../state/app_state.dart';
 import 'new_note_sheet.dart';
-import 'splash.dart';
 
 class EmptyDesk extends StatelessWidget {
   const EmptyDesk({super.key});
@@ -55,7 +55,7 @@ class EmptyDesk extends StatelessWidget {
                   ),
                   const SizedBox(height: 14),
                 ],
-                const Seal(size: 24, radius: 7),
+                const BrandIcon(size: 24),
               ],
             ),
           ),
@@ -405,15 +405,20 @@ class _GoalRing extends StatelessWidget {
         SizedBox(
           width: 34,
           height: 34,
-          child: CustomPaint(
-            painter: _RingPainter(progress, c.accent, c.line),
-            child: Center(
-              child: Text(
-                '${(progress * 100).round()}',
-                style: TextStyle(
-                  fontFamily: 'NotoSansSC',
-                  fontSize: 8.5,
-                  color: c.inkMuted,
+          child: TweenAnimationBuilder<double>(
+            tween: Tween(begin: 0, end: progress),
+            duration: const Duration(milliseconds: 720),
+            curve: Motion.enter,
+            builder: (context, value, _) => CustomPaint(
+              painter: _RingPainter(value, c.accent, c.line),
+              child: Center(
+                child: Text(
+                  '${(value * 100).round()}',
+                  style: TextStyle(
+                    fontFamily: 'NotoSansSC',
+                    fontSize: 8.5,
+                    color: c.inkMuted,
+                  ),
                 ),
               ),
             ),

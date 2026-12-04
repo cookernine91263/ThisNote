@@ -119,6 +119,13 @@ class AppPalette extends ThemeExtension<AppPalette> {
 
   bool get isDark => paper.computeLuminance() < 0.3;
 
+  /// 「选中 / 反色」用的底色与字色。
+  ///
+  /// 浅色下是墨底纸字。深色下墨本身是浅色，直接拿它当底会变成浅底深字，
+  /// 比界面还亮（提示、选中的小标签都中过招），所以深色改用抬高一层的深色。
+  Color get inverseSurface => isDark ? const Color(0xFF3B352C) : ink;
+  Color get onInverseSurface => isDark ? ink : paper;
+
   @override
   AppPalette copyWith({
     Color? paper,
@@ -311,14 +318,17 @@ class AppTheme {
       iconTheme: IconThemeData(color: c.inkSoft, size: 20),
       tooltipTheme: TooltipThemeData(
         waitDuration: const Duration(milliseconds: 420),
+        // 浅色下提示是「墨底纸字」；深色下墨是浅色，再用它当底就成了一块浅色标签，
+        // 反而比界面还亮。深色改用抬高一层的深色底 + 一圈描边，仍与背景分得开。
         decoration: BoxDecoration(
-          color: c.ink,
+          color: c.inverseSurface,
           borderRadius: BorderRadius.circular(8),
+          border: c.isDark ? Border.all(color: c.lineStrong) : null,
         ),
         textStyle: TextStyle(
           fontFamily: AppTypography.ui,
           fontSize: 12,
-          color: c.paper,
+          color: c.onInverseSurface,
           height: 1.3,
         ),
         padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),

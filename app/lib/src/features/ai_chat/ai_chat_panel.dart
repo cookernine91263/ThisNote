@@ -33,8 +33,7 @@ const Map<String, String> _en = <String, String>{
   '已插入纸上': 'Inserted into the note',
   '已替换选中': 'Replaced the selection',
   '已复制': 'Copied',
-  '正文已经变了，改为插入到光标处':
-      'The note changed; inserted at the cursor instead',
+  '引用已变更，请选择插入': 'The quote changed. Choose Insert to use the result.',
   '标题已更新': 'Title updated',
   '再试一次': 'Retry',
   '重试': 'Retry',
@@ -49,20 +48,27 @@ String _t(String zh, [Map<String, Object?>? args]) => tr(zh, args, _en);
 
 Future<void> openAiChat(
   BuildContext context,
-  EditorSession session,
-) async {
+  EditorSession session, {
+  bool floating = false,
+}) async {
   final ai = session.app.settings.aiSettings;
   if (!ai.configured) {
     await showAiConfigure(context, session.app);
     if (!context.mounted) return;
     if (!session.app.settings.aiSettings.configured) return;
   }
-  if (MediaQuery.sizeOf(context).width < 900) {
+  if (floating || MediaQuery.sizeOf(context).width < 900) {
     await showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
       useSafeArea: true,
       backgroundColor: AppPalette.of(context).surface,
+      sheetAnimationStyle: MediaQuery.disableAnimationsOf(context)
+          ? AnimationStyle.noAnimation
+          : const AnimationStyle(
+              duration: Motion.base,
+              reverseDuration: Motion.fast,
+            ),
       builder: (context) => SizedBox(
         height: MediaQuery.sizeOf(context).height * 0.92,
         child: AiChatPanel(
@@ -96,6 +102,8 @@ class _AiChatPanelState extends State<AiChatPanel> {
   final TextEditingController _composer = TextEditingController();
   final FocusNode _composerFocus = FocusNode();
   final ScrollController _scroll = ScrollController();
+  bool _followScheduled = false;
+  bool _jumpToLatest = false;
 
   @override
   void initState() {
@@ -113,13 +121,22 @@ class _AiChatPanelState extends State<AiChatPanel> {
   }
 
   void _follow() {
+    final position = _scroll.hasClients ? _scroll.position : null;
+    if (_followScheduled || (!_jumpToLatest && (position?.extentAfter ?? 0) > 32)) {
+      return;
+    }
+    final oldOffset = position?.pixels;
+    _followScheduled = true;
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted || !_scroll.hasClients) return;
-      _scroll.animateTo(
-        _scroll.position.maxScrollExtent,
-        duration: Motion.fast,
-        curve: Motion.enter,
-      );
+      _followScheduled = false;
+      if (!mounted) return;
+      final jump = _jumpToLatest;
+      _jumpToLatest = false;
+      if (!_scroll.hasClients) return;
+      final current = _scroll.position;
+      final moved = oldOffset != null && (current.pixels - oldOffset).abs() > 1;
+      if (!jump && (moved || current.isScrollingNotifier.value)) return;
+      _scroll.jumpTo(current.maxScrollExtent);
     });
   }
 
@@ -163,19 +180,20 @@ class _AiChatPanelState extends State<AiChatPanel> {
       quoteStart: action.needsSelection ? session.controller.selection.start : null,
       quoteEnd: action.needsSelection ? session.controller.selection.end : null,
       revision: session.revision,
+      onAccepted: () => _jumpToLatest = true,
     );
   }
 
   Future<void> _sendMessage() async {
-    final text = _composer.text.trim();
-    if (text.isEmpty) return;
+    final draft = _composer.text;
+    final text = draft.trim();
     final session = widget.session;
+    if (text.isEmpty || session.aiChat.busy) return;
     final selected = _selectedText();
     final selection = session.controller.selection;
     final prompt = selected.trim().isEmpty
         ? text
         : '选中的文字：\n$selected\n\n我的问题：\n$text';
-    _composer.clear();
     await session.aiChat.send(
       prompt: prompt,
       system: AiChatController.defaultSystem,
@@ -183,6 +201,11 @@ class _AiChatPanelState extends State<AiChatPanel> {
       quoteStart: selection.isCollapsed ? null : selection.start,
       quoteEnd: selection.isCollapsed ? null : selection.end,
       revision: session.revision,
+      onAccepted: () {
+        if (!mounted || !identical(widget.session, session)) return;
+        if (_composer.text == draft) _composer.clear();
+        _jumpToLatest = true;
+      },
     );
   }
 
@@ -207,11 +230,6 @@ class _AiChatPanelState extends State<AiChatPanel> {
   void _apply(AiMessage message, {required bool replace, bool asTitle = false}) {
     final session = widget.session;
     final controller = session.controller;
-    final canReplace = replace &&
-        message.quoteStart != null &&
-        message.quoteEnd != null &&
-        message.revision == session.revision &&
-        message.quoteEnd! > message.quoteStart!;
     final text = message.text.trim();
     if (text.isEmpty) return;
 
@@ -223,31 +241,28 @@ class _AiChatPanelState extends State<AiChatPanel> {
       return;
     }
 
-    if (canReplace) {
-      controller.replaceText(
-        message.quoteStart!,
-        message.quoteEnd! - message.quoteStart!,
-        text,
-        TextSelection.collapsed(offset: message.quoteStart! + text.length),
-      );
-    } else {
-      final selection = controller.selection;
-      final start = selection.isValid ? selection.start : controller.document.length - 1;
-      final end = selection.isValid ? selection.end : start;
-      controller.replaceText(
-        start,
-        end - start,
-        text,
-        TextSelection.collapsed(offset: start + text.length),
-      );
-      if (replace) {
-        showToast(context, _t('正文已经变了，改为插入到光标处'));
-      }
+    final document = controller.document;
+    final limit = document.length - 1;
+    final selection = controller.selection;
+    final cursor = selection.isValid ? selection.extentOffset.clamp(0, limit) : limit;
+    final start = replace ? message.quoteStart : cursor;
+    final end = replace ? message.quoteEnd : cursor;
+    if (start == null || end == null || start < 0 || end > limit ||
+        (replace && (end <= start || message.quote.isEmpty ||
+            deltaPlainText(document.toDelta().slice(start, end - start)) != message.quote))) {
+      showToast(context, _t('引用已变更，请选择插入'));
+      return;
     }
+    controller.replaceText(
+      start,
+      end - start,
+      text,
+      TextSelection.collapsed(offset: start + text.length),
+    );
     session.scheduleSave(immediate: true);
     showToast(
       context,
-      canReplace ? _t('已替换选中') : _t('已插入纸上'),
+      replace ? _t('已替换选中') : _t('已插入纸上'),
       icon: LucideIcons.sparkles,
     );
   }

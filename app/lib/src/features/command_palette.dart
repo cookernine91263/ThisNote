@@ -5,7 +5,6 @@ import 'package:lucide_icons_flutter/lucide_icons.dart';
 import 'package:provider/provider.dart';
 
 import '../core/i18n.dart';
-import '../core/format.dart';
 import '../core/icons.dart';
 import '../core/motion.dart';
 import '../core/theme.dart';
@@ -110,7 +109,7 @@ Future<void> showCommandPalette(BuildContext context) async {
     barrierDismissible: true,
     barrierLabel: _t('命令面板'),
     barrierColor: Colors.black.withValues(alpha: 0.18),
-    transitionDuration: Motion.base,
+    transitionDuration: Motion.durationOf(context, Motion.base),
     pageBuilder: (context, _, _) => _CommandDialog(hostContext: host),
     transitionBuilder: (context, animation, _, child) {
       final curved = CurvedAnimation(parent: animation, curve: Motion.spring);
@@ -174,11 +173,14 @@ class _CommandDialogState extends State<_CommandDialog> {
   int _selected = 0;
 
   List<_Command> _commands = [];
+  String? _lastQuery;
+  Object? _lastSearchRevision;
+  Map<String, List<_Command>> _groups = {};
+  List<_Command> _ordered = [];
 
   @override
   void initState() {
     super.initState();
-    _controller.addListener(() => setState(() => _selected = 0));
     _commands = _buildCommands(context.read<AppState>());
   }
 
@@ -461,7 +463,7 @@ class _CommandDialogState extends State<_CommandDialog> {
   }
   KeyEventResult _onKey(FocusNode node, KeyEvent event) {
     if (event is! KeyDownEvent) return KeyEventResult.ignored;
-    final filtered = _filtered;
+    final filtered = _results;
     if (event.logicalKey == LogicalKeyboardKey.arrowDown) {
       setState(() => _selected = (filtered.isEmpty ? 0 : (_selected + 1) % filtered.length));
       _ensureVisible();
@@ -484,21 +486,39 @@ class _CommandDialogState extends State<_CommandDialog> {
   }
 
   void _ensureVisible() {
-    final filtered = _filtered;
-    if (filtered.isEmpty) return;
-    final index = _selected.clamp(0, filtered.length - 1);
-    final target = (index * 54).toDouble();
-    if (_scroll.hasClients) {
-      _scroll.animateTo(
-        target.clamp(0, _scroll.position.maxScrollExtent),
-        duration: Motion.fast,
-        curve: Motion.enter,
-      );
+    if (_ordered.isEmpty || !_scroll.hasClients) return;
+    final item = _ordered[_selected];
+    final visible = _rowKeys[item]?.currentContext;
+    if (visible != null) {
+      Scrollable.ensureVisible(visible, alignmentPolicy:
+          ScrollPositionAlignmentPolicy.keepVisibleAtEnd);
+      Scrollable.ensureVisible(visible, alignmentPolicy:
+          ScrollPositionAlignmentPolicy.keepVisibleAtStart);
+      return;
     }
+    final headerCount = _groups.keys.toList().indexOf(item.group) + 1;
+    final offset = 8 + headerCount * 30.0 + _selected * 50.0;
+    _scroll.jumpTo(offset.clamp(0, _scroll.position.maxScrollExtent));
   }
 
-  List<_Command> get _filtered {
-    final q = _controller.text.trim().toLowerCase();
+  List<_Command> get _results {
+    final query = _controller.text.trim().toLowerCase();
+    final state = context.read<AppState>();
+    final revision = state.searchRevision;
+    if (query == _lastQuery && revision == _lastSearchRevision) return _ordered;
+    _lastQuery = query;
+    _lastSearchRevision = revision;
+    _groups = {};
+    for (final command in _filter(query, state)) {
+      _groups.putIfAbsent(command.group, () => []).add(command);
+    }
+    _ordered = _groups.values.expand((group) => group).toList();
+    _rowKeys.removeWhere((command, _) => !_ordered.contains(command));
+    if (_selected >= _ordered.length) _selected = 0;
+    return _ordered;
+  }
+
+  List<_Command> _filter(String q, AppState state) {
     if (q.isEmpty) {
       // 没输入时只露出最近几篇，别让笔记淹掉命令。
       var notes = 0;
@@ -514,24 +534,17 @@ class _CommandDialogState extends State<_CommandDialog> {
           (c.hint?.toLowerCase().contains(q) ?? false);
     }).toList();
     if (q.length < 2) return matches;
-    final state = context.read<AppState>();
-    final body = state.activeNotes
-        .where((note) => state.noteText(note.id).toLowerCase().contains(q))
-        .take(8)
-        .map(
-          (note) => _Command(
-            icon: kindIcon(note.kind),
-            label: '${_t('正文')}：'
-                '${note.title.trim().isEmpty ? _t('无题') : note.title.trim()}',
-            group: _t('搜索'),
-            hint: searchSnippet(
-                  state.noteText(note.id),
-                  _controller.text.trim(),
-                ) ??
-                note.excerpt,
-            action: () => state.openNote(note.id),
-          ),
-        );
+    final body = state.searchNoteBodies(q).take(8).map((match) {
+      final (note, snippet) = match;
+      return _Command(
+        icon: kindIcon(note.kind),
+        label: '${_t('正文')}：'
+            '${note.title.trim().isEmpty ? _t('无题') : note.title.trim()}',
+        group: _t('搜索'),
+        hint: snippet,
+        action: () => state.openNote(note.id),
+      );
+    });
     return [...matches, ...body];
   }
 
@@ -560,16 +573,15 @@ class _CommandDialogState extends State<_CommandDialog> {
   @override
   Widget build(BuildContext context) {
     final c = AppPalette.of(context);
-    final filtered = _filtered;
-    final groups = <String, List<_Command>>{};
-    for (final command in filtered) {
-      groups.putIfAbsent(command.group, () => []).add(command);
-    }
+    final filtered = _results;
+    final groups = _groups;
     var flatIndex = 0;
     final rows = <Widget>[];
     for (final entry in groups.entries) {
-      rows.add(Padding(
-        padding: const EdgeInsets.fromLTRB(20, 10, 20, 5),
+      rows.add(Container(
+        height: 30,
+        alignment: Alignment.centerLeft,
+        padding: const EdgeInsets.symmetric(horizontal: 20),
         child: Text(
           entry.key,
           style: TextStyle(
@@ -633,6 +645,7 @@ class _CommandDialogState extends State<_CommandDialog> {
                     Expanded(
                       child: TextField(
                         controller: _controller,
+                        onChanged: (_) => setState(() => _selected = 0),
                         focusNode: _focus,
                         autofocus: true,
                         style: TextStyle(
@@ -793,53 +806,62 @@ class _CommandRow extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final c = AppPalette.of(context);
-    return MouseRegion(
-      onEnter: (_) => onHover(),
-      child: GestureDetector(
-        onTap: onTap,
-        child: AnimatedContainer(
-          duration: Motion.fast,
-          height: 50,
-          margin: const EdgeInsets.symmetric(horizontal: 8),
-          padding: const EdgeInsets.symmetric(horizontal: 12),
-          decoration: BoxDecoration(
-            color: selected ? c.accentSoft : Colors.transparent,
-            borderRadius: BorderRadius.circular(8),
-          ),
-          child: Row(
-            children: [
-              Icon(
-                command.icon,
-                size: 16,
-                color: selected ? c.accent : c.inkMuted,
-              ),
-              const SizedBox(width: 12),
-              Text(
-                command.label,
-                style: TextStyle(
-                  fontFamily: 'NotoSansSC',
-                  fontSize: 12.5,
-                  color: c.ink,
+    return Semantics(
+      button: true,
+      selected: selected,
+      child: MouseRegion(
+        onEnter: (_) => onHover(),
+        child: GestureDetector(
+          onTap: onTap,
+          child: AnimatedContainer(
+            duration: Motion.durationOf(context, Motion.fast),
+            height: 50,
+            margin: const EdgeInsets.symmetric(horizontal: 8),
+            padding: const EdgeInsets.symmetric(horizontal: 12),
+            decoration: BoxDecoration(
+              color: selected ? c.accentSoft : Colors.transparent,
+              borderRadius: BorderRadius.circular(8),
+            ),
+            child: Row(
+              children: [
+                Icon(
+                  command.icon,
+                  size: 16,
+                  color: selected ? c.accent : c.inkMuted,
                 ),
-              ),
-              if (command.hint != null) ...[
                 const SizedBox(width: 12),
-                Expanded(
+                Flexible(
+                  flex: 2,
                   child: Text(
-                    command.hint!,
+                    command.label,
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: TextStyle(
                       fontFamily: 'NotoSansSC',
-                      fontSize: 10,
-                      color: c.inkMuted,
+                      fontSize: 12.5,
+                      color: c.ink,
                     ),
                   ),
                 ),
-              ] else
-                const Spacer(),
-              if (command.shortcut != null) Kbd(command.shortcut!),
-            ],
+                if (command.hint != null) ...[
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Text(
+                      command.hint!,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontFamily: 'NotoSansSC',
+                        fontSize: 10,
+                        color: c.inkMuted,
+                      ),
+                    ),
+                  ),
+                ] else
+                  const Spacer(),
+                if (command.shortcut != null) Kbd(command.shortcut!),
+              ],
+            ),
           ),
         ),
       ),

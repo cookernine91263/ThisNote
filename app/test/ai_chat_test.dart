@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -7,18 +8,52 @@ import 'package:this_note/src/data/models.dart';
 import 'package:this_note/src/data/repository.dart';
 import 'package:this_note/src/state/ai_chat.dart';
 
+class _SlowConversationStore extends NoteStore {
+  _SlowConversationStore(String path) : super(rootOverride: path);
+
+  final loadGate = Completer<void>();
+  final writeStarted = Completer<void>();
+  final writeGate = Completer<void>();
+  int loads = 0;
+
+  @override
+  Future<AiConversation?> loadConversation(String noteId) async {
+    loads++;
+    await loadGate.future;
+    return super.loadConversation(noteId);
+  }
+
+  @override
+  Future<void> saveConversation(AiConversation conversation) async {
+    if (!writeStarted.isCompleted) {
+      writeStarted.complete();
+      await writeGate.future;
+    }
+    await super.saveConversation(conversation);
+  }
+}
+
 void main() {
   late HttpServer server;
   final bodies = <Map<String, dynamic>>[];
+  Completer<void>? responseGate;
+  late Completer<void> requestReceived;
 
   setUp(() async {
     bodies.clear();
+    responseGate = null;
+    requestReceived = Completer<void>();
     server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
     server.listen((request) async {
       final raw = await utf8.decoder.bind(request).join();
       bodies.add(jsonDecode(raw) as Map<String, dynamic>);
-      request.response.headers.contentType =
-          ContentType('text', 'event-stream', charset: 'utf-8');
+      if (!requestReceived.isCompleted) requestReceived.complete();
+      await responseGate?.future;
+      request.response.headers.contentType = ContentType(
+        'text',
+        'event-stream',
+        charset: 'utf-8',
+      );
       request.response.write(
         'data: {"choices":[{"delta":{"content":"你"}}]}\n\n',
       );
@@ -26,7 +61,11 @@ void main() {
         'data: {"choices":[{"delta":{"content":"好"}}]}\n\n',
       );
       request.response.write('data: [DONE]\n\n');
-      await request.response.close();
+      try {
+        await request.response.close();
+      } on HttpException {
+        // A clear action may disconnect the client mid-stream.
+      }
     });
   });
 
@@ -35,12 +74,12 @@ void main() {
   });
 
   AiSettings settingsFor() => AiSettings(
-        enabled: true,
-        baseUrl: 'http://127.0.0.1:${server.port}/v1',
-        apiKey: 'test-key',
-        model: 'test-model',
-        thinking: 'fast',
-      );
+    enabled: true,
+    baseUrl: 'http://127.0.0.1:${server.port}/v1',
+    apiKey: 'test-key',
+    model: 'test-model',
+    thinking: 'fast',
+  );
 
   test('AI conversation persists and sends multi-turn history', () async {
     final temp = Directory.systemTemp.createTempSync('thisnote-ai-chat-');
@@ -70,8 +109,9 @@ void main() {
     expect(persisted!.messages.length, 2);
 
     final backupPath = await store.createBackup();
-    final archive =
-        ZipDecoder().decodeBytes(await File(backupPath).readAsBytes());
+    final archive = ZipDecoder().decodeBytes(
+      await File(backupPath).readAsBytes(),
+    );
     expect(archive.findFile('conversations/note-1.json'), isNotNull);
 
     await first.send(prompt: '第二句');
@@ -105,4 +145,42 @@ void main() {
     expect(await store.loadConversation('note-1'), isNull);
     reloaded.dispose();
   });
+
+  test(
+    'send shares the in-flight load and clear drains pending writes',
+    () async {
+      final temp = await Directory.systemTemp.createTemp('thisnote-ai-clear-');
+      final store = _SlowConversationStore(temp.path);
+      await store.init();
+      final chat = AiChatController(
+        store: store,
+        noteId: 'loading',
+        settings: settingsFor(),
+      );
+      addTearDown(() async {
+        chat.dispose();
+        await store.flushWrites();
+        await temp.delete(recursive: true);
+      });
+
+      responseGate = Completer<void>();
+      final loading = chat.load();
+      final sending = chat.send(prompt: 'one request');
+      expect(store.loads, 1);
+      store.loadGate.complete();
+      await loading;
+      await requestReceived.future;
+      await store.writeStarted.future;
+
+      final clearing = chat.clear();
+      expect(chat.messages, isEmpty);
+      store.writeGate.complete();
+      responseGate!.complete();
+      await clearing;
+      await sending;
+      expect(bodies, hasLength(1));
+      expect(chat.messages, isEmpty);
+      expect(await store.loadConversation(chat.noteId), isNull);
+    },
+  );
 }

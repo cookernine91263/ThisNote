@@ -61,8 +61,9 @@
 | 依赖 | 许可证 | 用途 |
 | --- | --- | --- |
 | Flutter / Dart | BSD-3-Clause | 跨平台框架与运行时 |
-| flutter_quill | MIT | 富文本编辑器与 Delta 文档模型 |
+| flutter_quill | MIT | 富文本编辑器与 Delta 文档模型（含本地性能补丁） |
 | quill_delta | MIT | Delta 数据结构 |
+| fast_gbk | BSD-3-Clause | 老式 GBK 文本导入 |
 | provider | MIT | 状态管理 |
 | path_provider | BSD-3-Clause | 应用数据目录 |
 | window_manager | MIT | 无边框窗口与窗口控制 |

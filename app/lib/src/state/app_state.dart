@@ -20,15 +20,19 @@ import '../data/repository.dart';
 import '../data/templates.dart';
 import '../features/editor/code_block.dart';
 import '../features/editor/huazi.dart';
+import '../ink/ink_controller.dart';
 import '../services/clipboard_image.dart';
 import '../services/docx_import.dart';
 import '../services/markdown_import.dart';
 import '../services/secrets_store.dart';
 import '../services/search_replace.dart';
+import '../services/text_encoding.dart';
 import 'ai_chat.dart';
+import 'board_controller.dart';
 
 /// 只在状态层生成的几条文案（新建文件夹、副本、导入占位标题）。
 const _en = <String, String>{
+  '有改动尚未保存，请先重试': 'Some changes could not be saved. Retry saving first.',
   '新文件夹': 'New folder',
   '{title} 副本': '{title} (copy)',
   '导入的笔记': 'Imported note',
@@ -42,6 +46,9 @@ class AppState extends ChangeNotifier {
 
   final NoteStore store;
   final SecretsStore secrets = SecretsStore();
+
+  /// 白板（"世界"）自己的状态。单独通知，避免拖动卡片时重建整个应用。
+  late final BoardController boards = BoardController(store);
   final Uuid _uuid = const Uuid();
   bool _secretsExternal = false;
 
@@ -61,8 +68,34 @@ class AppState extends ChangeNotifier {
   Map<String, int> _dayCache = const {};
   int _foldersRevision = 0;
   int _settingsRevision = 0;
-  String _visibleKey = '';
+  Object? _visibleKey;
+  (int, String)? _searchOrderKey;
+  List<NoteMeta> _searchOrder = const [];
+  final Expando<(int, String)> _sessionSearchText = Expando();
   List<NoteMeta> _visibleCache = const [];
+
+  /// 搜索时反复对全文做 toLowerCase 很贵（长文尤其明显）。
+  /// 这里按笔记缓存小写全文；正文一落盘就失效。
+  final Map<String, String> _lowerTextCache = <String, String>{};
+  void _invalidateText(String id) {
+    _lowerTextCache.remove(id);
+  }
+
+  String _lowerNoteText(String id) {
+    final editor = editorFor(id);
+    if (editor != null) {
+      final cached = _sessionSearchText[editor];
+      if (cached != null && cached.$1 == editor.revision) return cached.$2;
+      final lower = editor.plainText.toLowerCase();
+      _sessionSearchText[editor] = (editor.revision, lower);
+      return lower;
+    }
+    final cached = _lowerTextCache[id];
+    if (cached != null) return cached;
+    final lower = noteText(id).toLowerCase();
+    _lowerTextCache[id] = lower;
+    return lower;
+  }
 
   void _touchData() => _dataRevision++;
   void _touchFolders() => _foldersRevision++;
@@ -84,8 +117,19 @@ class AppState extends ChangeNotifier {
   String _filterQuery = '';
   Timer? _queryTimer;
   String sort = 'updated';
-  SaveStatus saveStatus = SaveStatus.idle;
-  String? lastSaveError;
+  Iterable<EditorSession> get _editors => [?session, ?secondarySession];
+
+  EditorSession? editorFor(String id) {
+    for (final editor in _editors) {
+      if (editor.note.id == id) return editor;
+    }
+    return null;
+  }
+
+  Future<Note?> noteForExport(String id) async {
+    await Future<void>.value();
+    return editorFor(id)?.draftSnapshot() ?? await store.loadNote(id);
+  }
 
   /// 每天实际写下的字数。今日进度、连续天数、热力图都读它，
   /// 这样续写旧稿也会算进今天。
@@ -106,9 +150,11 @@ class AppState extends ChangeNotifier {
     folders = await store.loadFolders();
     activity = await store.loadActivity();
     userTemplates = await store.loadTemplates();
+    await boards.load();
     await store.seedIfEmpty(notes);
     await _prepareIndex();
     await _prepareRecovery();
+    _touchData();
     // 用户字体只影响个别笔记，没必要挡住首帧；注册完再通知一次即可。
     unawaited(_loadCustomFonts().then((_) => _notify()));
     const listViews = {
@@ -130,16 +176,20 @@ class AppState extends ChangeNotifier {
       'today',
       'all',
       'time',
+      'favorites',
       'calendar',
       'tags',
       'stats',
       'trash',
       'search',
+      'board',
     ].contains(view)) {
       view = 'today';
     }
     sort = settings.sort;
     locked = settings.lockEnabled && (settings.pinHash?.isNotEmpty ?? false);
+    // 手机上进程被系统回收后重新打开，直接回到离开时的那篇。
+    if (Platform.isAndroid) await _restoreLastSession();
     ready = true;
     _notify();
   }
@@ -192,13 +242,26 @@ class AppState extends ChangeNotifier {
     await store.saveSettings(settings, includeSecrets: !_secretsExternal);
   }
 
+  /// 冷启动时回到上次正在写的那篇。只在手机上做：桌面重开时保持原来的
+  /// 空白工作台，避免抢走“打开应用整理笔记”的场景。
+  Future<void> _restoreLastSession() async {
+    if (!settings.onboardingDone || pendingRecovery.isNotEmpty) return;
+    final id = settings.lastNoteId;
+    if (id == null) return;
+    final meta = metaById(id);
+    if (meta == null || meta.isTrashed) {
+      settings.lastNoteId = null;
+      return;
+    }
+    await openNote(id, autofocus: false);
+  }
+
   Future<void> _prepareRecovery() async {
     final entries = await store.loadJournals();
     final valid = <JournalEntry>[];
     for (final entry in entries) {
-      final matches = notes.where((meta) => meta.id == entry.id);
-      final meta = matches.isEmpty ? null : matches.first;
-      if (meta == null || entry.savedAt.isAfter(meta.updatedAt)) {
+      final saved = await store.loadNote(entry.id);
+      if (saved == null || entry.savedAt.isAfter(saved.updatedAt)) {
         valid.add(entry);
       } else {
         await store.deleteJournal(entry.id);
@@ -208,21 +271,32 @@ class AppState extends ChangeNotifier {
   }
 
   Future<void> recoverJournal(JournalEntry entry) async {
-    final note = await store.loadNote(entry.id);
-    if (note != null) {
+    final meta = metaById(entry.id);
+    final loaded = await store.loadNote(entry.id);
+    final note =
+        loaded ??
+        Note.fromMeta(
+          meta ??
+              NoteMeta(
+                id: entry.id,
+                text: entry.text,
+                title: entry.title,
+                createdAt: entry.savedAt,
+                updatedAt: entry.savedAt,
+                day: dayKey(entry.savedAt),
+                kind: NoteKind.note,
+              ),
+        );
+    if (loaded == null || entry.savedAt.isAfter(loaded.updatedAt)) {
+      if (meta != null) _applyLibraryMeta(note, meta);
       note.title = entry.title;
       note.delta = entry.delta;
       note.text = entry.text;
+      if (entry.hasInk) note.ink = List.of(entry.ink);
       note.words = countWords(entry.text);
       note.updatedAt = DateTime.now();
       await store.saveNote(note);
-      final index = notes.indexWhere((meta) => meta.id == note.id);
-      if (index >= 0) {
-        notes[index] = note.toMeta();
-      } else {
-        notes.insert(0, note.toMeta());
-      }
-      _indexTexts[note.id] = note.text;
+      _indexSavedNote(note);
       await store.persistLibrary(notes);
       await openNote(note.id, force: true);
     }
@@ -266,6 +340,20 @@ class AppState extends ChangeNotifier {
     return matches.isEmpty ? '' : matches.first.text;
   }
 
+  /// 列表搜索卡片用的命中片段。复用 [_lowerNoteText] 的小写缓存，
+  /// 避免每张卡片都把几万字重新小写一遍。
+  String? searchSnippetFor(String id, String query) {
+    final needle = query.trim().toLowerCase();
+    if (needle.isEmpty) return null;
+    final at = _lowerNoteText(id).indexOf(needle);
+    if (at < 0) return null;
+    final text = noteText(id);
+    final start = (at - 18).clamp(0, text.length);
+    final end = (at + needle.length + 46).clamp(0, text.length);
+    final body = text.substring(start, end).replaceAll('\n', ' ').trim();
+    return '${start > 0 ? '…' : ''}$body${end < text.length ? '…' : ''}';
+  }
+
   Future<void> retryInit() async {
     try {
       await init();
@@ -286,6 +374,7 @@ class AppState extends ChangeNotifier {
     _libraryTimer?.cancel();
     _settingsTimer?.cancel();
     _queryTimer?.cancel();
+    boards.dispose();
     session?.dispose();
     secondarySession?.dispose();
     super.dispose();
@@ -295,23 +384,77 @@ class AppState extends ChangeNotifier {
   // 列表与筛选
   // ---------------------------------------------------------------------------
 
+  int _totalsRevision = -1;
+  (int, int, int) _totals = (0, 0, 0);
+
+  (int, int, int) get _libraryTotals {
+    if (_totalsRevision == _dataRevision) return _totals;
+    var count = 0;
+    var words = 0;
+    var seconds = 0;
+    for (final note in notes) {
+      if (note.isTrashed) continue;
+      count++;
+      words += note.words;
+      seconds += note.writingSeconds;
+    }
+    _totalsRevision = _dataRevision;
+    return _totals = (count, words, seconds);
+  }
+
   List<NoteMeta> get activeNotes =>
       notes.where((n) => !n.isTrashed).toList(growable: false);
 
   List<NoteMeta> get trashedNotes =>
       notes.where((n) => n.isTrashed).toList(growable: false);
 
+  Object get searchRevision => (
+    _dataRevision,
+    session,
+    session?.revision,
+    session?.titleController.text,
+    secondarySession,
+    secondarySession?.revision,
+    secondarySession?.titleController.text,
+  );
+
+  Iterable<(NoteMeta, String)> searchNoteBodies(String query) sync* {
+    for (final note in notes) {
+      if (note.isTrashed) continue;
+      final snippet = searchSnippetFor(note.id, query);
+      if (snippet != null) yield (note, snippet);
+    }
+  }
+
   List<NoteMeta> get visibleNotes {
-    final key = '$view|$tagFilter|$folderFilter|$_filterQuery|$sort|'
-        '${selectedDay?.millisecondsSinceEpoch}|$_dataRevision|$_foldersRevision';
+    final today = view == 'today' || (view == 'calendar' && selectedDay == null)
+        ? dayKey(DateTime.now())
+        : null;
+    final key = (view, tagFilter, folderFilter, _filterQuery, sort, selectedDay,
+      today, _dataRevision, _foldersRevision,
+      _filterQuery.isEmpty ? null : searchRevision);
     if (key == _visibleKey) return _visibleCache;
+    if (view == 'search') {
+      final searchKey = (_dataRevision, sort);
+      if (_searchOrderKey != searchKey) {
+        _searchOrder = activeNotes.toList()..sort((a, b) {
+          if (a.pinned != b.pinned) return a.pinned ? -1 : 1;
+          return compareSort(a, b);
+        });
+        _searchOrderKey = searchKey;
+      }
+      final q = _filterQuery.trim().toLowerCase();
+      _visibleKey = key;
+      return _visibleCache = q.isEmpty
+          ? _searchOrder
+          : _searchOrder.where((note) => _matchesSearch(note, q)).toList();
+    }
     Iterable<NoteMeta> list;
     switch (view) {
       case 'trash':
         list = trashedNotes;
         break;
       case 'today':
-        final today = dayKey(DateTime.now());
         list = activeNotes.where(
           (n) => n.day == today || dayKey(n.updatedAt) == today,
         );
@@ -347,11 +490,7 @@ class AppState extends ChangeNotifier {
     }
     final q = _filterQuery.trim().toLowerCase();
     if (q.isNotEmpty) {
-      list = list.where((n) {
-        return n.title.toLowerCase().contains(q) ||
-            noteText(n.id).toLowerCase().contains(q) ||
-            n.tags.any((t) => t.toLowerCase().contains(q));
-      });
+      list = list.where((n) => _matchesSearch(n, q));
     }
     final result = list.toList();
     final grouped = view == 'time' || view == 'calendar';
@@ -368,6 +507,13 @@ class AppState extends ChangeNotifier {
     _visibleKey = key;
     _visibleCache = ordered;
     return ordered;
+  }
+
+  bool _matchesSearch(NoteMeta note, String query) {
+    final title = editorFor(note.id)?.titleController.text ?? note.title;
+    return title.toLowerCase().contains(query) ||
+        _lowerNoteText(note.id).contains(query) ||
+        note.tags.any((tag) => tag.toLowerCase().contains(query));
   }
 
   int compareSort(NoteMeta a, NoteMeta b) {
@@ -431,10 +577,11 @@ class AppState extends ChangeNotifier {
   // 统计
   // ---------------------------------------------------------------------------
 
-  int get totalWords => activeNotes.fold(0, (s, n) => s + n.words);
+  int get activeNoteCount => _libraryTotals.$1;
 
-  int get totalWritingSeconds =>
-      activeNotes.fold(0, (s, n) => s + n.writingSeconds);
+  int get totalWords => _libraryTotals.$2;
+
+  int get totalWritingSeconds => _libraryTotals.$3;
 
   /// 每天写下的字数：以活跃度日志为准（续写旧稿也算），
   /// 没有日志的历史日期回退到按创建日归集。
@@ -559,6 +706,7 @@ class AppState extends ChangeNotifier {
   }
 
   void setQuery(String q, {bool debounce = false}) {
+    final enteredSearch = view != 'search';
     query = q;
     if (q.isNotEmpty) {
       view = 'search';
@@ -572,7 +720,9 @@ class AppState extends ChangeNotifier {
       _notify();
       return;
     }
-    _notify();
+    // 后续按键只更新输入框；列表要等防抖结束再过滤。这里没必要每按
+    // 一次键就重建整张列表（尤其是有长文摘要的搜索页）。
+    if (enteredSearch) _notify();
     _queryTimer = Timer(const Duration(milliseconds: 160), () {
       _filterQuery = q;
       _notify();
@@ -599,6 +749,7 @@ class AppState extends ChangeNotifier {
     String replacement, {
     bool caseSensitive = false,
     void Function(int done, int total)? onProgress,
+    void Function(int count)? onFailures,
   }) async {
     if (query.isEmpty) return 0;
     final candidates = activeNotes
@@ -611,43 +762,50 @@ class AppState extends ChangeNotifier {
             0)
         .toList();
     if (candidates.isEmpty) return 0;
-    final currentId = current?.id;
-    final reopenCurrent =
-        currentId != null && candidates.any((meta) => meta.id == currentId);
-    if (reopenCurrent) await closeEditor();
-
     var replaced = 0;
+    var failures = 0;
     var done = 0;
     for (final meta in candidates) {
       try {
-        final note = await store.loadNote(meta.id);
-        if (note != null) {
-          final result = replaceInDelta(
-            note.delta,
-            query,
-            replacement,
-            caseSensitive: caseSensitive,
-          );
-          if (result.count > 0) {
-            await store.saveSnapshot(note);
+        final editor = editorFor(meta.id);
+        if (editor != null && !await editor.flush()) {
+          throw StateError('Could not save the open draft');
+        }
+        final note = editor?.draftSnapshot() ?? await store.loadNote(meta.id);
+        if (note == null) throw StateError('Note is missing');
+        _applyLibraryMeta(note, meta);
+        final result = replaceInDelta(
+          note.delta,
+          query,
+          replacement,
+          caseSensitive: caseSensitive,
+        );
+        if (result.count > 0) {
+          await store.saveSnapshot(note);
+          if (editor != null && identical(editorFor(meta.id), editor)) {
+            editor.replaceDocument(result.delta, note.title);
+            if (!await editor.flush()) {
+              throw StateError('Could not save replacement');
+            }
+          } else if (editor == null) {
             note.delta = result.delta;
             note.text = result.text;
             note.words = countWords(note.text);
             note.updatedAt = DateTime.now();
             await store.saveNote(note);
-            final index = notes.indexWhere((item) => item.id == note.id);
-            if (index >= 0) notes[index] = note.toMeta();
-            replaced += result.count;
+            _indexSavedNote(note);
+          } else {
+            throw StateError('Editor closed during replacement');
           }
+          replaced += result.count;
         }
       } catch (_) {
-        // 单篇失败不拖垮整批；下一轮可以再替换。
+        failures++;
       }
-      done++;
-      onProgress?.call(done, candidates.length);
+      onProgress?.call(++done, candidates.length);
     }
     await _flushLibrary();
-    if (reopenCurrent) await openNote(currentId, autofocus: false);
+    onFailures?.call(failures);
     _notify();
     return replaced;
   }
@@ -679,48 +837,113 @@ class AppState extends ChangeNotifier {
     return result;
   }
 
+  int _folderTreeRevision = -1;
+  final _folderById = <String, Folder>{};
+  final _childrenByParent = <String?, List<Folder>>{};
+
+  void _cacheFolderTree() {
+    if (_folderTreeRevision == _foldersRevision) return;
+    _folderTreeRevision = _foldersRevision;
+    _folderById.clear();
+    _childrenByParent.clear();
+    for (final folder in folders) {
+      _folderById[folder.id] = folder;
+      _childrenByParent.putIfAbsent(folder.parentId, () => []).add(folder);
+    }
+    for (final siblings in _childrenByParent.values) {
+      siblings.sort((a, b) => a.order.compareTo(b.order));
+    }
+  }
+
   List<Folder> childFolders(String? parentId) {
-    final result = folders.where((f) => f.parentId == parentId).toList();
-    result.sort((a, b) => a.order.compareTo(b.order));
-    return result;
+    _cacheFolderTree();
+    return List.of(_childrenByParent[parentId] ?? const []);
   }
 
   Folder? folderById(String? id) {
-    if (id == null) return null;
-    for (final folder in folders) {
-      if (folder.id == id) return folder;
-    }
-    return null;
+    _cacheFolderTree();
+    return _folderById[id];
   }
 
   Set<String> folderTreeIds(String id) {
-    final result = <String>{id};
-    var changed = true;
-    while (changed) {
-      changed = false;
-      for (final folder in folders) {
-        if (folder.parentId != null &&
-            result.contains(folder.parentId) &&
-            result.add(folder.id)) {
-          changed = true;
-        }
+    _cacheFolderTree();
+    final result = <String>{};
+    final pending = [id];
+    while (pending.isNotEmpty) {
+      final next = pending.removeLast();
+      if (result.add(next)) {
+        pending.addAll(
+          (_childrenByParent[next] ?? const []).map((folder) => folder.id),
+        );
       }
     }
     return result;
   }
 
+  (int, int)? _folderStatsRevision;
+  final _directFolderStats = <String, (int, int)>{};
+  final _folderStats = <String, (int, int)>{};
+
+  void _cacheFolderStats() {
+    final revision = (_foldersRevision, _dataRevision);
+    if (_folderStatsRevision == revision) return;
+    _folderStatsRevision = revision;
+    _cacheFolderTree();
+    _directFolderStats.clear();
+    _folderStats.clear();
+    for (final note in notes) {
+      final id = note.folderId;
+      if (id == null || note.isTrashed) continue;
+      final direct = _directFolderStats[id] ?? (0, 0);
+      _directFolderStats[id] = (direct.$1 + 1, direct.$2 + note.words);
+    }
+    _folderStats.addAll(_directFolderStats);
+    final remaining = <String, int>{
+      for (final folder in folders)
+        folder.id: _childrenByParent[folder.id]?.length ?? 0,
+    };
+    final leaves = [
+      for (final entry in remaining.entries)
+        if (entry.value == 0) entry.key,
+    ];
+    final completed = <String>{};
+    while (leaves.isNotEmpty) {
+      final id = leaves.removeLast();
+      completed.add(id);
+      final parent = _folderById[id]?.parentId;
+      if (parent == null || !remaining.containsKey(parent)) continue;
+      final subtree = _folderStats[id] ?? (0, 0);
+      final parentStats = _folderStats[parent] ?? (0, 0);
+      _folderStats[parent] = (
+        parentStats.$1 + subtree.$1,
+        parentStats.$2 + subtree.$2,
+      );
+      final pending = remaining[parent]! - 1;
+      remaining[parent] = pending;
+      if (pending == 0) leaves.add(parent);
+    }
+    // A legacy library may contain a cycle. Count each reachable folder once.
+    for (final id in remaining.keys.where((id) => !completed.contains(id))) {
+      var count = 0;
+      var words = 0;
+      for (final descendant in folderTreeIds(id)) {
+        final direct = _directFolderStats[descendant] ?? (0, 0);
+        count += direct.$1;
+        words += direct.$2;
+      }
+      _folderStats[id] = (count, words);
+    }
+  }
+
   int folderCount(String id, {bool includeChildren = true}) {
-    final ids = includeChildren ? folderTreeIds(id) : {id};
-    return activeNotes
-        .where((n) => n.folderId != null && ids.contains(n.folderId))
-        .length;
+    _cacheFolderStats();
+    final stats = includeChildren ? _folderStats : _directFolderStats;
+    return stats[id]?.$1 ?? 0;
   }
 
   int folderWords(String id) {
-    final ids = folderTreeIds(id);
-    return activeNotes
-        .where((n) => n.folderId != null && ids.contains(n.folderId))
-        .fold(0, (sum, n) => sum + n.words);
+    _cacheFolderStats();
+    return _folderStats[id]?.$2 ?? 0;
   }
 
   Future<Folder> createFolder(String name, {String? parentId}) async {
@@ -1181,21 +1404,31 @@ class AppState extends ChangeNotifier {
     bool autofocus = true,
     bool force = false,
   }) async {
+    if (_restoringBackup || _disposed) return;
+    final request = ++_primaryOpenRequest;
     if (current?.id == id) return;
-    if (secondaryNote?.id == id) await closeSecondary();
-    await closeEditor();
-    final note = await store.loadNote(id);
-    if (note == null) return;
-    final matches = notes.where((n) => n.id == id);
-    final meta = matches.isEmpty ? null : matches.first;
-    if (meta != null) {
-      note
-        ..folderId = meta.folderId
-        ..sortOrder = meta.sortOrder
-        ..pinned = meta.pinned
-        ..fixed = meta.fixed
-        ..favorite = meta.favorite;
+    final loaded = await store.loadNote(id);
+    if (loaded == null || request != _primaryOpenRequest || _disposed) return;
+    Note note = loaded;
+    final previous = session;
+    while (true) {
+      // The secondary pane can acquire the target while the file is loading.
+      final other = secondarySession?.note.id == id ? secondarySession : null;
+      if (other != null && !await other.flush()) return;
+      if (request != _primaryOpenRequest || _disposed) return;
+      if (previous != null && !await previous.flush()) return;
+      if (request != _primaryOpenRequest || _disposed) return;
+      final targetPane = secondarySession?.note.id == id ? secondarySession : null;
+      if (!identical(other, targetPane) || (other?.dirty ?? false)) continue;
+      if (other != null) {
+        note = other.note;
+        _detachEditor(other);
+      }
+      break;
     }
+    final meta = metaById(id);
+    if (meta != null) _applyLibraryMeta(note, meta);
+    if (previous != null && identical(session, previous)) _detachEditor(previous);
     if (!openTabs.contains(id)) {
       openTabs.add(id);
       while (openTabs.length > 8) {
@@ -1204,7 +1437,11 @@ class AppState extends ChangeNotifier {
     }
     current = note;
     session = EditorSession(app: this, note: note);
-    saveStatus = SaveStatus.saved;
+    // 记下现场：手机上被系统回收后重新打开能回到这篇。
+    if (Platform.isAndroid) {
+      settings.lastNoteId = note.id;
+      unawaited(_persistSettings());
+    }
     _notify();
     // 打开后把光标放进纸里：第一下键盘输入不该被吞掉。
     // 手机上只有"新建"才主动弹键盘，翻看旧笔记不打扰。
@@ -1215,9 +1452,9 @@ class AppState extends ChangeNotifier {
       Platform.isWindows || Platform.isLinux || Platform.isMacOS;
 
   void _focusEditorSoon() {
+    final s = session;
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      final s = session;
-      if (_disposed || s == null) return;
+      if (_disposed || s == null || !identical(s, session)) return;
       if (s.titleController.text.trim().isEmpty) {
         s.titleFocus.requestFocus();
       } else {
@@ -1226,59 +1463,86 @@ class AppState extends ChangeNotifier {
     });
   }
 
-  Future<void> closeEditor() async {
-    final s = session;
-    if (s != null) {
-      await s.flush();
-      s.dispose();
+  int _primaryOpenRequest = 0;
+  int _secondaryOpenRequest = 0;
+
+  Future<bool> closeEditor() async {
+    final request = ++_primaryOpenRequest;
+    final editor = session;
+    if (editor == null) return true;
+    if (!await editor.flush()) return false;
+    if (request != _primaryOpenRequest || _disposed) return false;
+    if (!identical(session, editor)) return session == null;
+    _detachEditor(editor);
+    // 用户主动回到列表：下次启动就停在列表，不再自动打开这篇。
+    if (Platform.isAndroid) {
+      settings.lastNoteId = null;
+      unawaited(_persistSettings());
     }
-    session = null;
-    current = null;
-    saveStatus = SaveStatus.idle;
     await _flushLibrary();
     await persistActivity();
     _notify();
+    return true;
   }
 
-  /// 关窗/退出前调用：正文与活跃度都落盘，再交给窗口销毁。
-  Future<void> closeApp() async {
-    await closeSecondary();
-    await closeEditor();
-    openTabs.clear();
+  void _detachEditor(EditorSession editor) {
+    if (identical(session, editor)) {
+      session = null;
+      current = null;
+    }
+    if (identical(secondarySession, editor)) {
+      secondarySession = null;
+      secondaryNote = null;
+    }
+    editor.dispose();
+  }
+
+  Future<bool> closeApp() async {
+    if (_restoringBackup) return false;
+    ++_primaryOpenRequest;
+    ++_secondaryOpenRequest;
+    if (!await saveNow()) return false;
     await persistSettingsNow();
-    await _flushLibrary();
-    await persistActivity();
+    await store.flushWrites();
+    if (!await saveNow(strict: true)) return false;
+    for (final editor in _editors.toList()) {
+      _detachEditor(editor);
+    }
+    openTabs.clear();
+    return true;
   }
 
   Future<void> openSecondaryNote(String id) async {
+    if (_restoringBackup || _disposed) return;
+    final request = ++_secondaryOpenRequest;
     if (id == current?.id || id == secondaryNote?.id) return;
-    await closeSecondary();
     final note = await store.loadNote(id);
-    if (note == null) return;
-    final matches = notes.where((item) => item.id == id);
-    final meta = matches.isEmpty ? null : matches.first;
-    if (meta != null) {
-      note
-        ..folderId = meta.folderId
-        ..sortOrder = meta.sortOrder
-        ..pinned = meta.pinned
-        ..fixed = meta.fixed
-        ..favorite = meta.favorite;
+    if (note == null || request != _secondaryOpenRequest || _disposed) return;
+    final previous = secondarySession;
+    if (previous != null && !await previous.flush()) return;
+    if (request != _secondaryOpenRequest || _disposed || current?.id == id) {
+      return;
+    }
+    final meta = metaById(id);
+    if (meta != null) _applyLibraryMeta(note, meta);
+    if (previous != null && identical(secondarySession, previous)) {
+      _detachEditor(previous);
     }
     secondaryNote = note;
     secondarySession = EditorSession(app: this, note: note);
     _notify();
   }
 
-  Future<void> closeSecondary() async {
-    final s = secondarySession;
-    if (s != null) {
-      await s.flush();
-      s.dispose();
-    }
-    secondarySession = null;
-    secondaryNote = null;
+  Future<bool> closeSecondary() async {
+    final request = ++_secondaryOpenRequest;
+    final editor = secondarySession;
+    if (editor == null) return true;
+    if (!await editor.flush()) return false;
+    if (request != _secondaryOpenRequest || _disposed) return false;
+    if (!identical(secondarySession, editor)) return secondarySession == null;
+    _detachEditor(editor);
     _notify();
+    return true;
   }
 
   Future<void> switchTab(String id) => openNote(id);
@@ -1316,34 +1580,30 @@ class AppState extends ChangeNotifier {
   Future<void> closeTab(String id) async {
     final index = openTabs.indexOf(id);
     if (index < 0) return;
-    openTabs.removeAt(index);
-    if (current?.id != id) {
-      _notify();
-      return;
+    final wasCurrent = current?.id == id;
+    if (wasCurrent && !await closeEditor()) return;
+    openTabs.remove(id);
+    if (wasCurrent && openTabs.isNotEmpty) {
+      await openNote(openTabs[index.clamp(0, openTabs.length - 1)]);
     }
-    if (openTabs.isEmpty) {
-      await closeEditor();
-      return;
-    }
-    final next = openTabs[index.clamp(0, openTabs.length - 1)];
-    await openNote(next);
+    _notify();
   }
 
   void _scheduleLibraryPersist() {
     _libraryTimer?.cancel();
     _libraryTimer = Timer(const Duration(milliseconds: 1200), () {
       _libraryTimer = null;
-      unawaited(store.persistLibrary(notes));
+      unawaited(_flushLibrary());
     });
   }
 
-  Future<void> _flushLibrary() async {
+  Future<void> _flushLibrary({bool strict = false}) async {
     _libraryTimer?.cancel();
     _libraryTimer = null;
     try {
       await store.persistLibrary(notes);
     } catch (_) {
-      // 索引写失败不该影响正文；下次保存或重建会补上。
+      if (strict) rethrow;
     }
   }
 
@@ -1390,11 +1650,9 @@ class AppState extends ChangeNotifier {
     note.text = parts.join();
     note.words = countWords(note.text);
     await store.saveNote(note);
-    notes.insert(0, note.toMeta());
-    _touchData();
+    _indexSavedNote(note);
     await store.persistLibrary(notes);
     await openNote(note.id, force: true);
-    saveStatus = SaveStatus.saved;
     _notify();
     return note;
   }
@@ -1429,23 +1687,25 @@ String _expandTemplateText(String input) {
       .replaceAll('{{time}}', time);
 }
 
-List<dynamic> _expandTemplateDelta(List<dynamic> delta) {
-  return [
-    for (final op in delta)
-      if (op is Map && op['insert'] is String)
-        {
-          ...op.cast<dynamic, dynamic>(),
-          'insert': _expandTemplateText(op['insert'] as String),
-        }
-      else
-        op,
-  ];
-}
+  List<dynamic> _expandTemplateDelta(List<dynamic> delta) {
+    return [
+      for (final op in delta)
+        if (op is Map && op['insert'] is String)
+          {
+            ...op.cast<dynamic, dynamic>(),
+            'insert': _expandTemplateText(op['insert'] as String),
+          }
+        else
+          op,
+    ];
+  }
 
-Future<UserTemplate?> saveCurrentAsTemplate(String name) async {
-    final s = session;
-    if (s == null) return null;
-    await s.flush();
+  Future<UserTemplate?> saveCurrentAsTemplate(
+    String name, {
+    EditorSession? editor,
+  }) async {
+    final s = editor ?? session;
+    if (s == null || !identical(editorFor(s.note.id), s)) return null;
     final template = UserTemplate(
       id: 'user_${DateTime.now().microsecondsSinceEpoch}',
       name: name.trim().isEmpty ? tr('我的模板') : name.trim(),
@@ -1500,8 +1760,7 @@ Future<UserTemplate?> saveCurrentAsTemplate(String name) async {
       words: countWords(result.text),
     );
     await store.saveNote(note);
-    notes.insert(0, note.toMeta());
-    _touchData();
+    _indexSavedNote(note);
     await store.persistLibrary(notes);
     await openNote(note.id, force: true);
     return note;
@@ -1515,9 +1774,17 @@ Future<UserTemplate?> saveCurrentAsTemplate(String name) async {
     final title = first.isEmpty
         ? '来自分享'
         : (first.length > 40 ? first.substring(0, 40) : first);
-    await createNote(title: title);
-    final s = session;
-    if (s == null) return;
+    final note = await createNote(title: title);
+    final s = editorFor(note.id);
+    if (s == null) {
+      note.delta = [
+        {'insert': '$shared\n'},
+      ];
+      note.text = shared;
+      note.words = countWords(shared);
+      await persistNote(note);
+      return;
+    }
     s.controller.replaceText(
       0,
       0,
@@ -1549,7 +1816,7 @@ Future<UserTemplate?> saveCurrentAsTemplate(String name) async {
       words: countWords(parsed.text),
     );
     await store.saveNote(note);
-    notes.insert(0, note.toMeta());
+    _indexSavedNote(note);
     await store.persistLibrary(notes);
     _notify();
     return note;
@@ -1583,9 +1850,9 @@ Future<UserTemplate?> saveCurrentAsTemplate(String name) async {
           final bytes = await File(path).readAsBytes();
           if (await importDocx(bytes, p.basename(path)) != null) imported++;
         } else if (const ['.md', '.markdown', '.txt'].contains(ext)) {
-          final content = await File(path).readAsString();
+          final bytes = await File(path).readAsBytes();
           await importMarkdown(
-            content: content,
+            content: decodeTextBytes(bytes),
             filename: p.basename(path),
           );
           imported++;
@@ -1609,18 +1876,18 @@ Future<UserTemplate?> saveCurrentAsTemplate(String name) async {
   /// 编辑会话里的 Note 是另一份对象；列表里改的元数据要同步过去，
   /// 否则下一次自动保存会用旧的 pinned / fixed / folderId 覆盖回来。
   void _syncOpenMeta(NoteMeta meta) {
-    void sync(Note? note) {
-      if (note == null || note.id != meta.id) return;
-      note
-        ..pinned = meta.pinned
-        ..fixed = meta.fixed
-        ..favorite = meta.favorite
-        ..folderId = meta.folderId
-        ..sortOrder = meta.sortOrder;
-    }
+    final editor = editorFor(meta.id);
+    if (editor != null) _applyLibraryMeta(editor.note, meta);
+  }
 
-    sync(current);
-    sync(secondaryNote);
+  void _applyLibraryMeta(Note note, NoteMeta meta) {
+    note
+      ..folderId = meta.folderId
+      ..sortOrder = meta.sortOrder
+      ..pinned = meta.pinned
+      ..fixed = meta.fixed
+      ..favorite = meta.favorite
+      ..deletedAt = meta.deletedAt;
   }
 
   Future<void> togglePin(NoteMeta meta) async {
@@ -1762,26 +2029,53 @@ Future<UserTemplate?> saveCurrentAsTemplate(String name) async {
     _notify();
   }
 
-  Future<void> trashMany(Iterable<String> ids) async {
-    final idSet = ids.toSet();
-    final now = DateTime.now();
-    var closedCurrent = false;
-    for (final note in notes) {
-      if (!idSet.contains(note.id) || note.deletedAt != null) continue;
-      note.deletedAt = now;
-      if (current?.id == note.id) {
-        session?.note.deletedAt = now;
-        openTabs.remove(note.id);
-        closedCurrent = true;
+  Future<bool> trashMany(Iterable<String> ids, {bool reopenTab = true}) async {
+    final targets = ids
+        .toSet()
+        .where((id) => metaById(id)?.isTrashed == false)
+        .toSet();
+    if (targets.isEmpty) return false;
+    final editors = _editors
+        .where((editor) => targets.contains(editor.note.id))
+        .toList();
+    final saved = await Future.wait(editors.map((editor) => editor.flush()));
+    if (saved.contains(false)) return false;
+    final closedPrimary = targets.contains(current?.id);
+    final deletedAt = DateTime.now();
+    final changed = notes.where((note) => targets.contains(note.id)).toList();
+    for (final note in changed) {
+      note.deletedAt = deletedAt;
+    }
+    try {
+      await store.persistLibrary(notes);
+    } catch (_) {
+      for (final note in changed) {
+        note.deletedAt = null;
       }
-      if (secondaryNote?.id == note.id) {
-        secondarySession?.note.deletedAt = now;
+      _notify();
+      return false;
+    }
+    for (final editor in editors) {
+      if (!identical(editorFor(editor.note.id), editor)) continue;
+      if (!await editor.flush()) {
+        for (final id in targets) {
+          metaById(id)?.deletedAt = null;
+        }
+        await _flushLibrary();
+        _notify();
+        return false;
       }
     }
+    for (final editor in editors) {
+      if (identical(editorFor(editor.note.id), editor)) _detachEditor(editor);
+    }
+    openTabs.removeWhere(targets.contains);
     _touchData();
-    await store.persistLibrary(notes);
-    if (closedCurrent) await closeEditor();
+    if (reopenTab && closedPrimary && openTabs.isNotEmpty) {
+      await openNote(openTabs.last, autofocus: false);
+    }
     _notify();
+    return true;
   }
 
   Future<void> moveNotesToFolder(
@@ -1813,37 +2107,29 @@ Future<UserTemplate?> saveCurrentAsTemplate(String name) async {
   }
 
   /// 复制一份，插到列表最前面。返回副本，源笔记不存在时返回 null。
-  Future<Note?> duplicateNote(String id) async {    final source = await store.loadNote(id);
+  Future<Note?> duplicateNote(String id) async {
+    final source = await noteForExport(id);
     if (source == null) return null;
+    final meta = metaById(id);
+    if (meta != null) _applyLibraryMeta(source, meta);
     final now = DateTime.now();
     final copy = Note.fromJson({
       ...source.toJson(),
-      'id': '${source.id}-copy-${now.millisecondsSinceEpoch}',
+      'id': _uuid.v4(),
       'title': tr('{title} 副本', {'title': source.title}, _en),
       'createdAt': now.toIso8601String(),
       'updatedAt': now.toIso8601String(),
+      'deletedAt': null,
     });
     await store.saveNote(copy);
-    notes.insert(0, copy.toMeta());
+    _indexSavedNote(copy);
     await store.persistLibrary(notes);
     _notify();
     return copy;
   }
 
-  Future<void> trashNote(String id) async {
-    final i = notes.indexWhere((e) => e.id == id);
-    if (i < 0) return;
-    notes[i].deletedAt = DateTime.now();
-    _touchData();
-    await store.persistLibrary(notes);
-    if (current?.id == id) {
-      session?.note.deletedAt = notes[i].deletedAt;
-      openTabs.remove(id);
-      await closeEditor();
-      if (openTabs.isNotEmpty) await openNote(openTabs.last);
-    }
-    _notify();
-  }
+  Future<bool> trashNote(String id, {bool reopenTab = true}) =>
+      trashMany([id], reopenTab: reopenTab);
 
   Future<void> restoreNote(String id) async {
     final i = notes.indexWhere((e) => e.id == id);
@@ -1854,75 +2140,56 @@ Future<UserTemplate?> saveCurrentAsTemplate(String name) async {
     _notify();
   }
 
-  Future<void> purgeNote(String id) async {
-    openTabs.remove(id);
-    if (current?.id == id) {
-      // 永久删除时不能再 flush，否则刚删掉的 note 文件会被写回来。
-      final s = session;
-      session = null;
-      current = null;
-      saveStatus = SaveStatus.idle;
-      s?.dispose();
-    }
-    notes.removeWhere((e) => e.id == id);
-    _indexTexts.remove(id);
-    _touchData();
-    await store.deleteNoteFile(id);
-    await store.persistLibrary(notes);
-    if (session == null && openTabs.isNotEmpty) {
-      await openNote(openTabs.last);
-    }
-    _notify();
-  }
+  Future<void> purgeNote(String id) => _purgeNotes({id});
 
-  Future<void> emptyTrash() async {
-    final ids = trashedNotes.map((note) => note.id).toSet();
+  Future<void> emptyTrash() =>
+      _purgeNotes(trashedNotes.map((note) => note.id).toSet());
+
+  Future<void> _purgeNotes(Set<String> ids) async {
+    if (ids.isEmpty) return;
+    final editors = _editors
+        .where((editor) => ids.contains(editor.note.id))
+        .toList();
+    await Future.wait(editors.map((editor) => editor.stopSaving()));
+    for (final editor in editors) {
+      if (identical(editorFor(editor.note.id), editor)) _detachEditor(editor);
+    }
     openTabs.removeWhere(ids.contains);
-    if (current != null && ids.contains(current!.id)) {
-      final s = session;
-      session = null;
-      current = null;
-      saveStatus = SaveStatus.idle;
-      s?.dispose();
+    for (final id in ids) {
+      await store.deleteNoteFile(id);
+      notes.removeWhere((note) => note.id == id);
+      _indexTexts.remove(id);
+      _invalidateText(id);
     }
-    for (final n in trashedNotes) {
-      await store.deleteNoteFile(n.id);
-      _indexTexts.remove(n.id);
-    }
-    notes.removeWhere((n) => n.isTrashed);
     _touchData();
     await store.persistLibrary(notes);
     if (session == null && openTabs.isNotEmpty) {
-      await openNote(openTabs.last);
+      await openNote(openTabs.last, autofocus: false);
     }
     _notify();
   }
 
-  /// 由 EditorSession 调用，保存正文并同步索引。
-  Future<void> persistNote(Note note, {bool snapshot = false}) async {
-    saveStatus = SaveStatus.saving;
-    _notify();
-    try {
-      await store.saveNote(note);
-      await store.deleteJournal(note.id);
-      if (snapshot) await store.saveSnapshot(note);
-      final meta = note.toMeta();
-      final i = notes.indexWhere((e) => e.id == note.id);
-      if (i >= 0) {
-        notes[i] = meta;
-      } else {
-        notes.insert(0, meta);
-      }
-      _indexTexts[note.id] = note.text;
-      _touchData();
-      // note 文件与全文索引已经落盘；library 索引晚一点写，避免每 900ms 重写整份。
-      _scheduleLibraryPersist();
-      saveStatus = SaveStatus.saved;
-      lastSaveError = null;
-    } catch (e) {
-      saveStatus = SaveStatus.error;
-      lastSaveError = e.toString();
+  void _indexSavedNote(Note note) {
+    final meta = note.toMeta();
+    final index = notes.indexWhere((item) => item.id == note.id);
+    if (index == -1) {
+      notes.insert(0, meta);
+    } else {
+      notes[index] = meta;
     }
+    _indexTexts[note.id] = note.text;
+    _invalidateText(note.id);
+    _touchData();
+  }
+
+  /// 保存正文成功后才更新列表与全文索引。
+  Future<void> persistNote(Note note, {bool snapshot = false}) async {
+    await store.saveNote(note);
+    if (snapshot) await store.saveSnapshot(note);
+    final meta = metaById(note.id);
+    if (meta != null) _applyLibraryMeta(note, meta);
+    _indexSavedNote(note);
+    _scheduleLibraryPersist();
     _notify();
   }
 
@@ -1932,10 +2199,11 @@ Future<UserTemplate?> saveCurrentAsTemplate(String name) async {
     final before = activity.wordsOn(day);
     activity.touch(day, noteId, words);
     if (activity.wordsOn(day) == before) return;
-    _touchData();
+    // 活跃度统计的缓存先失效即可；紧接着的 persistNote 会统一通知界面，
+    // 不必在这里再触发一轮长文档重绘。
+    _dayRevision = -1;
     _activityTimer?.cancel();
     _activityTimer = Timer(const Duration(seconds: 2), persistActivity);
-    _notify();
   }
 
   /// 活跃度只是统计，写失败不该影响正文保存。
@@ -2002,25 +2270,69 @@ Future<UserTemplate?> saveCurrentAsTemplate(String name) async {
         .toList();
   }
 
-  Future<void> setNoteGoal(int words) async {
-    final s = session;
-    if (s == null) return;
+  Future<void> setNoteGoal(int words, {EditorSession? editor}) async {
+    final s = editor ?? session;
+    if (s == null || !identical(editorFor(s.note.id), s)) return;
     s.note.goalWords = words.clamp(0, 100000);
     s.dirty = true;
     await s.flush();
     _notify();
   }
 
-  Future<void> saveNow() async {
-    await session?.flush();
-    await _flushLibrary();
+  Future<bool> saveNow({bool strict = false}) async {
+    final results = await Future.wait(_editors.map((editor) => editor.flush()));
+    if (results.contains(false)) return false;
+    await _flushLibrary(strict: strict);
     await persistActivity();
-    _notify();
+    return boards.flush();
+  }
+
+  bool _restoringBackup = false;
+
+  Future<void> _prepareBackup() async {
+    if (!await saveNow(strict: true)) {
+      throw StateError(tr('有改动尚未保存，请先重试', null, _en));
+    }
+    await persistSettingsNow();
+    await store.flushWrites();
+  }
+
+  Future<String> createBackup() async {
+    await _prepareBackup();
+    return store.createBackup();
+  }
+
+  Future<void> restoreBackup(String zipPath) async {
+    if (_restoringBackup) return;
+    _restoringBackup = true;
+    try {
+      await store.restoreBackup(
+        zipPath,
+        beforeCommit: () async {
+          await _prepareBackup();
+          ++_primaryOpenRequest;
+          ++_secondaryOpenRequest;
+          for (final editor in _editors.toList()) {
+            await editor.stopSaving();
+            _detachEditor(editor);
+          }
+          openTabs.clear();
+        },
+      );
+      await reload();
+    } finally {
+      _restoringBackup = false;
+      _notify();
+    }
   }
 
   Future<void> reload() async {
-    await closeSecondary();
-    await closeEditor();
+    for (final editor in _editors.toList()) {
+      if (!await editor.flush()) return;
+    }
+    for (final editor in _editors.toList()) {
+      _detachEditor(editor);
+    }
     openTabs.clear();
     settings = await store.loadSettings();
     await _loadSecrets();
@@ -2028,28 +2340,35 @@ Future<UserTemplate?> saveCurrentAsTemplate(String name) async {
     await _loadCustomFonts();
     notes = await store.loadLibrary();
     folders = await store.loadFolders();
+    activity = await store.loadActivity();
+    userTemplates = await store.loadTemplates();
+    await boards.load();
+    _lowerTextCache.clear();
     await _prepareIndex();
     await _prepareRecovery();
     _touchData();
+    _touchFolders();
     _settingsRevision++;
     query = '';
+    _filterQuery = '';
+    _queryTimer?.cancel();
     tagFilter = null;
     folderFilter = null;
+    sort = settings.sort;
     _notify();
   }
 
   Future<List<Snapshot>> historyFor(String id) => store.loadSnapshots(id);
 
-  Future<void> restoreSnapshot(Snapshot snapshot) async {
-    final s = session;
-    if (s == null) return;
-    // 先把「现在」留成一个版本：恢复本身也必须是可回溯的。
-    await s.flush(snapshot: true);
-    s.controller.document = Document.fromJson(snapshot.delta);
-    s.titleController.text = snapshot.title;
-    s.dirty = true;
-    await s.flush();
-    _notify();
+  Future<bool> restoreSnapshot(
+    Snapshot snapshot, {
+    EditorSession? editor,
+  }) async {
+    final target = editor ?? session;
+    if (target == null || !await target.flush(snapshot: true)) return false;
+    if (!identical(editorFor(target.note.id), target)) return false;
+    target.replaceDocument(snapshot.delta, snapshot.title);
+    return target.flush();
   }
 
   // ---------------------------------------------------------------------------
@@ -2242,6 +2561,7 @@ class EditorSession extends ChangeNotifier {
       document: Document.fromJson(note.delta),
       selection: const TextSelection.collapsed(offset: 0),
     );
+    ink = InkController(strokes: note.ink, onChanged: _onInkChanged);
     titleController = TextEditingController(text: note.title);
     final cursor = note.cursorOffset.clamp(0, controller.document.length);
     if (cursor > 0) {
@@ -2255,6 +2575,7 @@ class EditorSession extends ChangeNotifier {
     titleController.addListener(_onTitleChanged);
     _lastSelection = controller.selection;
     _lastDocLength = controller.document.length;
+    _lastDocument = controller.document;
     _lastTitle = titleController.text;
     styleCheckOpen = app.settings.styleCheck;
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -2288,23 +2609,61 @@ class EditorSession extends ChangeNotifier {
     _snapshotTimer = Timer.periodic(const Duration(minutes: 5), (_) {
       if (dirty) flush(snapshot: true);
     });
-    _journalTimer = Timer.periodic(const Duration(seconds: 5), (_) {
-      if (!dirty) return;
+    // 崩溃草稿是兜底，不是每次按键的实时镜像。太长篇时每 5 秒序列化
+    // 一遍整篇 Delta 会挤占输入帧；10 秒仍然只丢很少一点字。
+    _journalTimer = Timer.periodic(const Duration(seconds: 10), (_) {
+      if (_savingStopped ||
+          !dirty ||
+          _editRevision == _journalRevision ||
+          _journalWrite != null) {
+        return;
+      }
+      final revision = _editRevision;
+      _journalRevision = revision;
       final entry = JournalEntry(
         id: note.id,
         title: titleController.text,
         delta: controller.document.toDelta().toJson(),
         text: plainText,
+        ink: List.of(ink.strokes),
         savedAt: DateTime.now(),
       );
-      unawaited(app.store.saveJournal(note.id, entry.toJson()));
+      _journalWrite = app.store
+          .saveJournal(note.id, entry.toJson())
+          .catchError((Object _) {
+            if (_journalRevision == revision) _journalRevision = -1;
+          })
+          .whenComplete(() => _journalWrite = null);
     });
   }
 
   final AppState app;
   final Note note;
   late final QuillController controller;
+  late final InkController ink;
   late final TextEditingController titleController;
+
+  bool inkMode = false;
+
+  /// 直接在文章上写字。进入时收起键盘，退出时不动正文。
+  void toggleInkMode([bool? value]) {
+    final next = value ?? !inkMode;
+    if (next == inkMode) return;
+    inkMode = next;
+    if (next) {
+      editorFocus.unfocus();
+      titleFocus.unfocus();
+    } else {
+      editorFocus.requestFocus();
+    }
+    notifyListeners();
+  }
+
+  void _onInkChanged() {
+    dirty = true;
+    scheduleSave();
+    _notifySoon();
+  }
   final FocusNode editorFocus = FocusNode();
   final FocusNode titleFocus = FocusNode();
   final ScrollController scrollController = ScrollController();
@@ -2316,17 +2675,46 @@ class EditorSession extends ChangeNotifier {
   void setAiOpen(bool open) {
     if (aiOpen == open) return;
     aiOpen = open;
+    if (open) {
+      outlineOpen = false;
+      backlinksOpen = false;
+      styleCheckOpen = false;
+    }
     notifyListeners();
   }
 
   Timer? _debounce;
   Timer? _snapshotTimer;
   Timer? _journalTimer;
+  int _journalRevision = -1;
+  bool _closed = false;
+  bool _notifyScheduled = false;
   StreamSubscription<dynamic>? _changesSub;
   TextSelection _lastSelection = const TextSelection.collapsed(offset: 0);
   int _lastDocLength = -1;
+  Document? _lastDocument;
   String _lastTitle = '';
-  bool dirty = false;
+  int _editRevision = 0;
+  int _savedRevision = 0;
+  Future<bool>? _saving;
+  bool _snapshotPending = false;
+  Future<void>? _journalWrite;
+  bool _savingStopped = false;
+  String? saveError;
+  bool get dirty => _savedRevision != _editRevision;
+  set dirty(bool value) {
+    if (value) {
+      _editRevision++;
+    } else {
+      _savedRevision = _editRevision;
+    }
+  }
+
+  bool get isSaving => _saving != null;
+
+  SaveStatus get saveStatus => saveError != null
+      ? SaveStatus.error
+      : (dirty || _saving != null ? SaveStatus.saving : SaveStatus.saved);
   DateTime? lastSaved;
   int renderEpoch = 0;
 
@@ -2392,9 +2780,7 @@ class EditorSession extends ChangeNotifier {
   int get words {
     if (_wordsRevision != _revision) {
       _wordsRevision = _revision;
-      _wordsCache = countWords(
-        deltaPlainText(controller.document.toDelta()),
-      );
+      _wordsCache = countWords(_ensurePlainText());
     }
     return _wordsCache;
   }
@@ -2569,6 +2955,7 @@ class EditorSession extends ChangeNotifier {
   void toggleOutline() {
     outlineOpen = !outlineOpen;
     if (outlineOpen) {
+      aiOpen = false;
       findOpen = false;
       styleCheckOpen = false;
       backlinksOpen = false;
@@ -2579,6 +2966,7 @@ class EditorSession extends ChangeNotifier {
   void toggleStyleCheck() {
     styleCheckOpen = !styleCheckOpen;
     if (styleCheckOpen) {
+      aiOpen = false;
       findOpen = false;
       outlineOpen = false;
       backlinksOpen = false;
@@ -2589,6 +2977,7 @@ class EditorSession extends ChangeNotifier {
   void toggleBacklinks() {
     backlinksOpen = !backlinksOpen;
     if (backlinksOpen) {
+      aiOpen = false;
       findOpen = false;
       outlineOpen = false;
       styleCheckOpen = false;
@@ -2597,6 +2986,7 @@ class EditorSession extends ChangeNotifier {
   }
 
   List<OutlineEntry> get outline {
+    if (_outlineRevision == _revision) return _outlineCache;
     final result = <OutlineEntry>[];
     for (final node in controller.document.root.children) {
       if (node is! Line) continue;
@@ -2608,8 +2998,13 @@ class EditorSession extends ChangeNotifier {
         OutlineEntry(level: level, text: text, offset: node.documentOffset),
       );
     }
+    _outlineRevision = _revision;
+    _outlineCache = result;
     return result;
   }
+
+  int _outlineRevision = -1;
+  List<OutlineEntry> _outlineCache = const [];
 
   /// 标题是块级属性，规范位置在段尾的换行上。
   /// 早期模板把 header 写在了文字本身，这里兼容一下，老笔记也能进目录。
@@ -2746,21 +3141,74 @@ class EditorSession extends ChangeNotifier {
 
   String get plainText {
     if (_plainRevision != _revision) {
-      _plainRevision = _revision;
-      _plainCache =
-          deltaPlainText(controller.document.toDelta()).trimRight();
+      _ensurePlainText();
     }
     return _plainCache;
   }
 
+  /// 字数与纯文本共用一次 Delta → 文本转换。
+  String _ensurePlainText() {
+    if (_plainRevision != _revision) {
+      _plainCache = deltaPlainText(controller.document.toDelta()).trimRight();
+      _plainRevision = _revision;
+    }
+    return _plainCache;
+  }
+
+  /// 文档变化会同时触发 controller 监听和 changes 流：合并成一次通知，
+  /// 避免同一按键让字数、工具栏、页脚各重建两遍。
+  void _notifySoon() {
+    if (_notifyScheduled || _closed) return;
+    _notifyScheduled = true;
+    scheduleMicrotask(() {
+      _notifyScheduled = false;
+      if (!_closed) notifyListeners();
+    });
+  }
+
+  void _notify() {
+    if (!_closed) notifyListeners();
+  }
+
   /// 文档变化只做增量标记：不再为每次按键编码整篇 Delta。
   void _onDocChanged(dynamic change) {
+    if (change is DocChange) _shiftInkAnchors(change);
     _accumulateWriting();
     _findCacheKey = '';
     _revision++;
     dirty = true;
-    notifyListeners();
+    _notifySoon();
+    _notifySearchDraft();
     scheduleSave();
+  }
+
+  void _notifySearchDraft() {
+    if (app.view != 'search' || _searchDraftScheduled) return;
+    _searchDraftScheduled = true;
+    scheduleMicrotask(() {
+      _searchDraftScheduled = false;
+      if (!_closed && app.view == 'search') app._notify();
+    });
+  }
+
+  bool _searchDraftScheduled = false;
+
+  /// 正文增删时把墨迹的落点一起挪，画在第三段的圈不会因为
+  /// 在前面补了一段就跑到别处去。
+  void _shiftInkAnchors(DocChange change) {
+    var index = 0;
+    for (final op in change.change.operations) {
+      final length = op.length ?? 0;
+      if (op.key == Operation.retainKey) {
+        index += length;
+      } else if (op.key == Operation.deleteKey) {
+        if (length > 0) ink.shiftAnchors(index, length, 0);
+      } else if (op.key == Operation.insertKey) {
+        final inserted = length > 0 ? length : 1;
+        ink.shiftAnchors(index, 0, inserted);
+        index += inserted;
+      }
+    }
   }
 
   /// 文档长度变化同步处理，保证输入后立刻能读到时序/字数；
@@ -2773,6 +3221,17 @@ class EditorSession extends ChangeNotifier {
       changed = true;
     }
     final length = controller.document.length;
+    if (!identical(controller.document, _lastDocument)) {
+      _lastDocument = controller.document;
+      unawaited(_changesSub?.cancel());
+      _changesSub = controller.changes.listen(_onDocChanged);
+      _lastDocLength = length;
+      _revision++;
+      _findCacheKey = '';
+      dirty = true;
+      changed = true;
+      scheduleSave();
+    }
     if (length != _lastDocLength) {
       _lastDocLength = length;
       _accumulateWriting();
@@ -2782,7 +3241,7 @@ class EditorSession extends ChangeNotifier {
       changed = true;
       scheduleSave();
     }
-    if (changed) notifyListeners();
+    if (changed) _notifySoon();
   }
 
   void _onTitleChanged() {
@@ -2790,40 +3249,125 @@ class EditorSession extends ChangeNotifier {
       _accumulateWriting();
       _lastTitle = titleController.text;
       dirty = true;
-      notifyListeners();
+      _notifySoon();
+      _notifySearchDraft();
       scheduleSave();
     }
   }
 
   void scheduleSave({bool immediate = false}) {
+    if (_closed || _savingStopped) return;
     _debounce?.cancel();
     if (immediate) {
       flush();
     } else {
-      _debounce = Timer(const Duration(milliseconds: 900), () => flush());
+      // 长篇的一次落盘要序列化整篇 JSON；写字时 0.9 秒就写一遍会一直
+      // 有磁盘/编码工作在后台排队。给长文稍微长一点的防抖。
+      final delay = controller.document.length > 8000 ? 1400 : 900;
+      _debounce = Timer(Duration(milliseconds: delay), () => flush());
     }
   }
 
-  Future<void> flush({bool snapshot = false}) async {
-    _debounce?.cancel();
-    if (!dirty && !snapshot) return;
+  void replaceDocument(List<dynamic> delta, String title) {
+    final selection = controller.selection;
+    controller.document = Document.fromJson(delta);
+    final limit = (controller.document.length - 1).clamp(
+      0,
+      controller.document.length,
+    );
+    controller.updateSelection(
+      TextSelection(
+        baseOffset: selection.baseOffset.clamp(0, limit),
+        extentOffset: selection.extentOffset.clamp(0, limit),
+      ),
+      ChangeSource.local,
+    );
+    titleController.text = title;
+    renderEpoch++;
+    _notify();
+  }
+
+  Note draftSnapshot() {
     final text = plainText;
-    note.title = titleController.text.trim();
-    note.cursorOffset = controller.selection.extentOffset;
-    note.scrollOffset = scrollController.hasClients
-        ? scrollController.offset
-        : note.scrollOffset;
-    note.delta = controller.document.toDelta().toJson();
-    note.text = text;
-    note.words = countWords(text);
-    note.writingSeconds = writingSeconds;
-    note.updatedAt = DateTime.now();
-    if (note.day.isEmpty) note.day = dayKey(note.createdAt);
-    app.recordActivity(note.id, note.words);
-    dirty = false;
-    lastSaved = DateTime.now();
-    notifyListeners();
-    await app.persistNote(note, snapshot: snapshot);
+    return Note.fromJson({
+      ...note.toJson(),
+      'title': titleController.text.trim(),
+      'cursorOffset': controller.selection.extentOffset,
+      'scrollOffset': scrollController.hasClients
+          ? scrollController.offset
+          : note.scrollOffset,
+      'delta': controller.document.toDelta().toJson(),
+      'text': text,
+      'words': words,
+      'writingSeconds': writingSeconds,
+      'ink': [for (final stroke in ink.strokes) stroke.toJson()],
+    });
+  }
+
+  Future<bool> flush({bool snapshot = false}) async {
+    _snapshotPending |= snapshot;
+    // Quill emits equal-length and formatting changes on an async stream.
+    await Future<void>.value();
+    while (!_closed && !_savingStopped) {
+      final active = _saving;
+      if (active != null) {
+        if (!await active) return false;
+        continue;
+      }
+      _debounce?.cancel();
+      if (!dirty && !_snapshotPending) return true;
+      final revision = _editRevision;
+      final draft = draftSnapshot()..updatedAt = DateTime.now();
+      final snapshotThisWrite = _snapshotPending;
+      _snapshotPending = false;
+      final write = _saveDraft(draft, revision, snapshot: snapshotThisWrite);
+      _saving = write;
+      _notify();
+      final saved = await write;
+      _saving = null;
+      if (!saved) _snapshotPending |= snapshotThisWrite;
+      _notify();
+      if (!saved) return false;
+    }
+    return !_closed && !dirty;
+  }
+
+  Future<bool> _saveDraft(
+    Note draft,
+    int revision, {
+    required bool snapshot,
+  }) async {
+    try {
+      await app.persistNote(draft, snapshot: snapshot);
+      _savedRevision = revision;
+      note
+        ..title = draft.title
+        ..delta = draft.delta
+        ..text = draft.text
+        ..words = draft.words
+        ..writingSeconds = draft.writingSeconds
+        ..cursorOffset = draft.cursorOffset
+        ..scrollOffset = draft.scrollOffset
+        ..ink = draft.ink
+        ..updatedAt = draft.updatedAt;
+      app.recordActivity(draft.id, draft.words);
+      lastSaved = draft.updatedAt;
+      saveError = null;
+      return true;
+    } catch (error) {
+      saveError = error.toString();
+      return false;
+    }
+  }
+
+  Future<void> stopSaving() async {
+    _savingStopped = true;
+    _debounce?.cancel();
+    _snapshotTimer?.cancel();
+    _journalTimer?.cancel();
+    await _saving;
+    await _journalWrite;
+    await aiChat.stopAndDrain();
   }
 
   /// 标签、心情这类元数据改动不经过正文，dirty 可能还是 false。
@@ -2951,12 +3495,14 @@ class EditorSession extends ChangeNotifier {
 
   @override
   void dispose() {
+    _closed = true;
     _debounce?.cancel();
     _snapshotTimer?.cancel();
     _journalTimer?.cancel();
     _sprintTimer?.cancel();
     _changesSub?.cancel();
     aiChat.dispose();
+    ink.dispose();
     controller.removeListener(_onControllerChanged);
     titleController.removeListener(_onTitleChanged);
     controller.dispose();

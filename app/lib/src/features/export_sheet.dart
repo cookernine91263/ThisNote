@@ -9,6 +9,7 @@ import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 import 'package:provider/provider.dart';
 import 'package:share_plus/share_plus.dart';
+import 'package:url_launcher/url_launcher.dart';
 
 import '../core/format.dart';
 import '../core/i18n.dart';
@@ -42,15 +43,23 @@ const Map<String, String> _en = <String, String>{
   '导出整个文件夹': 'Export the whole folder',
   '打包成 ZIP，解压后保留文件夹结构。':
       'Pack a ZIP that keeps the folder structure when extracted.',
+  '无法打开 PDF 阅读器': 'Could not open a PDF reader',
+  '请先重试保存笔记': 'Retry saving the notes first',
   '没有可导出的内容': 'Nothing to export',
 };
 
 String _t(String zh, [Map<String, Object?>? args]) => tr(zh, args, _en);
 
-Future<void> showExportSheet(BuildContext context) async {
+Future<void> showExportSheet(BuildContext context, {String? noteId}) async {
   final state = context.read<AppState>();
-  final note = state.current;
-  if (note == null) return;
+  final id = noteId ?? state.current?.id;
+  if (id == null) return;
+  final note = await state.noteForExport(id);
+  if (!context.mounted) return;
+  if (note == null) {
+    showToast(context, _t('没有可导出的内容'));
+    return;
+  }
   final format = await showDialog<ExportFormat>(
     context: context,
     barrierColor: Colors.black.withValues(alpha: 0.22),
@@ -58,19 +67,13 @@ Future<void> showExportSheet(BuildContext context) async {
   );
   if (format == null || !context.mounted) return;
   if (format == ExportFormat.png) {
-    await showPngExport(context);
+    await showPngExport(context, note: note, store: state.store);
     return;
   }
   final accent = AppPalette.of(context).accent;
 
-  showDialog<void>(
-    context: context,
-    barrierDismissible: false,
-    barrierColor: Colors.black.withValues(alpha: 0.18),
-    builder: (context) => const _BusyDialog(),
-  );
+  final closeProgress = _showExportProgress(context);
   try {
-    await state.saveNow();
     final exporter = NoteExporter(state.store);
     Uint8List bytes;
     var printAfter = false;
@@ -100,23 +103,15 @@ Future<void> showExportSheet(BuildContext context) async {
         bytes = Uint8List.fromList(utf8.encode(exporter.txt(note)));
         break;
     }
-    if (printAfter && !Platform.isAndroid) {
+    if (printAfter && Platform.isWindows) {
       final dir = await getTemporaryDirectory();
-      final file = File(p.join(
-        dir.path,
-        '${_safeName(note.title)}.pdf',
-      ));
+      final file = File(p.join(dir.path, '${_safeName(note.title)}.pdf'));
       await file.writeAsBytes(bytes, flush: true);
-      await Process.start(
-        'cmd',
-        ['/c', 'start', '', file.path],
-        runInShell: true,
-      );
+      if (!await launchUrl(Uri.file(file.path))) {
+        throw StateError(_t('无法打开 PDF 阅读器'));
+      }
       if (context.mounted) {
-        showToast(
-          context,
-          _t('已打开 PDF，可在阅读器里打印'),
-        );
+        showToast(context, _t('已打开 PDF，可在阅读器里打印'));
       }
       return;
     }
@@ -156,8 +151,23 @@ Future<void> showExportSheet(BuildContext context) async {
       showToast(context, _t('导出失败：{e}', {'e': e}));
     }
   } finally {
-    if (context.mounted) Navigator.of(context, rootNavigator: true).pop();
+    closeProgress();
   }
+}
+
+VoidCallback _showExportProgress(BuildContext context, {String? message}) {
+  final navigator = Navigator.of(context, rootNavigator: true);
+  final route = DialogRoute<void>(
+    context: context,
+    barrierDismissible: false,
+    barrierColor: Colors.black.withValues(alpha: 0.18),
+    builder: (_) =>
+        PopScope(canPop: false, child: _BusyDialog(message: message)),
+  );
+  navigator.push(route);
+  return () {
+    if (navigator.mounted && route.isActive) navigator.removeRoute(route);
+  };
 }
 
 String _safeName(String title) {
@@ -191,7 +201,10 @@ Future<void> showFolderExport(BuildContext context, Folder folder) async {
   );
   if (format == null || !context.mounted) return;
 
-  await state.saveNow();
+  if (!await state.saveNow()) {
+    if (context.mounted) showToast(context, _t('请先重试保存笔记'));
+    return;
+  }
   if (!context.mounted) return;
 
   final name = _safeName(folder.name);
@@ -247,12 +260,7 @@ Future<void> showFolderExport(BuildContext context, Folder folder) async {
     return;
   }
 
-  showDialog<void>(
-    context: context,
-    barrierDismissible: false,
-    barrierColor: Colors.black.withValues(alpha: 0.18),
-    builder: (context) => _BusyDialog(message: _t('正在打包…')),
-  );
+  final closeProgress = _showExportProgress(context, message: _t('正在打包…'));
   try {
     final result = await buildFolderZip(
       store: state.store,
@@ -268,7 +276,7 @@ Future<void> showFolderExport(BuildContext context, Folder folder) async {
       showToast(context, _t('导出失败：{e}', {'e': e}));
     }
   } finally {
-    if (context.mounted) Navigator.of(context, rootNavigator: true).pop();
+    closeProgress();
   }
 }
 
@@ -335,17 +343,18 @@ class _ExportDialog extends StatelessWidget {
             children: [
               Row(
                 children: [
-                  Text(
-                    _t('导出这篇文字'),
-                    style: TextStyle(
-                      fontFamily: I18n.isEn ? 'NotoSansSC' : 'WenKai',
-                      fontSize: I18n.isEn ? 20 : 24,
-                      fontWeight: I18n.isEn ? FontWeight.w600 : null,
-                      letterSpacing: I18n.isEn ? 0.3 : 1,
-                      color: c.ink,
+                  Expanded(
+                    child: Text(
+                      _t('导出这篇文字'),
+                      style: TextStyle(
+                        fontFamily: I18n.isEn ? 'NotoSansSC' : 'WenKai',
+                        fontSize: I18n.isEn ? 20 : 24,
+                        fontWeight: I18n.isEn ? FontWeight.w600 : null,
+                        letterSpacing: I18n.isEn ? 0.3 : 1,
+                        color: c.ink,
+                      ),
                     ),
                   ),
-                  const Spacer(),
                   SoftIconButton(
                     icon: LucideIcons.x,
                     size: 30,
@@ -365,7 +374,8 @@ class _ExportDialog extends StatelessWidget {
               ),
               const SizedBox(height: 16),
               for (final format in ExportFormat.values)
-                _FormatRow(format: format),
+                if (format != ExportFormat.printPdf || Platform.isWindows)
+                  _FormatRow(format: format),
             ],
           ),
         ),

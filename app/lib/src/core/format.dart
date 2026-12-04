@@ -104,19 +104,26 @@ String relativeTime(DateTime d) {
 }
 
 /// 中日韩字符按字计，西文按词计。
+///
+/// 两个正则只在启动时建一次：统计会在每个按键后跑，重复 new RegExp
+/// 比匹配本身还贵。CJK 与西文合并成一条交替式，全文只扫一遍。
+final RegExp _wordPattern = RegExp(
+  r'[\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF\u3040-\u30FF\uAC00-\uD7AF]'
+  r"|[A-Za-z0-9]+(?:['’\-][A-Za-z0-9]+)*",
+);
+final RegExp _whitespace = RegExp(r'\s+');
+
 int countWords(String text) {
   if (text.trim().isEmpty) return 0;
-  final cjk = RegExp(r'[\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF\u3040-\u30FF\uAC00-\uD7AF]')
-      .allMatches(text)
-      .length;
-  final latin = RegExp(r"[A-Za-z0-9]+(?:['’\-][A-Za-z0-9]+)*")
-      .allMatches(text)
-      .length;
-  return cjk + latin;
+  return _wordPattern.allMatches(text).length;
 }
 
 String excerptOf(String text, {int max = 84}) {
-  final clean = text.replaceAll(RegExp(r'\s+'), ' ').trim();
+  // 图片等嵌入在正文里是一个占位符，摘要里不该把它当成字显示出来。
+  final clean = text
+      .replaceAll('\uFFFC', ' ')
+      .replaceAll(_whitespace, ' ')
+      .trim();
   if (clean.length <= max) return clean;
   return '${clean.substring(0, max)}…';
 }

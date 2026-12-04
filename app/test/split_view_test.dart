@@ -94,8 +94,17 @@ void main() {
     expect(tester.takeException(), isNull);
 
     // 更窄的分屏也要收得下标题栏。
+    final editor = state.session!.editorKey.currentState;
     tester.view.physicalSize = const Size(1024, 768);
     await tester.pump(const Duration(milliseconds: 400));
     expect(tester.takeException(), isNull);
+    expect(editor, isNotNull);
+    expect(state.session!.editorKey.currentState, same(editor));
+
+    // The same draft stays mounted when crossing the shell breakpoint.
+    tester.view.physicalSize = const Size(820, 720);
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(tester.takeException(), isNull);
+    expect(state.session!.editorKey.currentState, same(editor));
   });
 }

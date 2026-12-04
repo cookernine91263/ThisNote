@@ -1,4 +1,3 @@
-import 'dart:convert';
 import 'dart:io';
 
 import 'package:file_selector/file_selector.dart';
@@ -13,8 +12,10 @@ import 'package:url_launcher/url_launcher.dart';
 
 import '../services/library_export.dart';
 import '../services/ai_service.dart';
+import '../services/text_encoding.dart';
 import '../services/webdav_service.dart';
 
+import '../core/brand_icon.dart';
 import '../core/format.dart';
 import '../core/i18n.dart';
 import '../core/motion.dart';
@@ -26,7 +27,6 @@ import '../state/app_state.dart';
 import 'editor/color_picker.dart';
 import 'editor/huazi.dart';
 import 'onboarding.dart';
-import 'splash.dart';
 
 class SettingsPage extends StatelessWidget {
   const SettingsPage({super.key});
@@ -356,14 +356,26 @@ class SettingsPage extends StatelessWidget {
                   _SettingSwitch(
                     label: _t('段落聚焦'),
                     description: _t('只留下正在写的那一段，其余文字轻轻淡去'),
-                    value: s.paragraphFocus,
-                    onChanged: (v) =>
-                        state.updateSettings((x) => x.paragraphFocus = v),
+                    value: s.editorFocusMode == EditorFocusMode.paragraph,
+                    onChanged: (v) => state.updateSettings(
+                      (x) => x.editorFocusMode =
+                          v ? EditorFocusMode.paragraph : EditorFocusMode.off,
+                    ),
                   ),
                   const SizedBox(height: 10),
                   _SettingSwitch(
-                    label: _t('文风检查'),
-                    description: _t('标出口水词、重复词和过长的句子'),
+                    label: _t('单行聚焦'),
+                    description: _t('只突出光标所在的那一行，包括自动折行'),
+                    value: s.editorFocusMode == EditorFocusMode.line,
+                    onChanged: (v) => state.updateSettings(
+                      (x) => x.editorFocusMode =
+                          v ? EditorFocusMode.line : EditorFocusMode.off,
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  _SettingSwitch(
+                    label: _t('默认打开文风检查'),
+                    description: _t('在桌面打开笔记时展开文风检查面板'),
                     value: s.styleCheck,
                     onChanged: (v) =>
                         state.updateSettings((x) => x.styleCheck = v),
@@ -441,12 +453,15 @@ class SettingsPage extends StatelessWidget {
                   const SizedBox(height: 4),
                   Row(
                     children: [
-                      Text(
-                        _t('今天已写 {n} 字', {'n': state.todayWords}),
-                        style: TextStyle(
-                          fontFamily: 'NotoSansSC',
-                          fontSize: 10.5,
-                          color: c.inkMuted,
+                      Flexible(
+                        flex: 2,
+                        child: Text(
+                          _t('今天已写 {n} 字', {'n': state.todayWords}),
+                          style: TextStyle(
+                            fontFamily: 'NotoSansSC',
+                            fontSize: 10.5,
+                            color: c.inkMuted,
+                          ),
                         ),
                       ),
                       const SizedBox(width: 12),
@@ -615,7 +630,7 @@ class SettingsPage extends StatelessWidget {
                 children: [
                   Row(
                     children: [
-                      const Seal(size: 42, radius: 12),
+                      const BrandIcon(size: 42),
                       const SizedBox(width: 12),
                       Expanded(
                         child: Column(
@@ -754,21 +769,25 @@ class SettingsPage extends StatelessWidget {
   }
 
   Future<void> _backup(BuildContext context, AppState state) async {
-    final path = await state.store.createBackup();
-    if (!context.mounted) return;
-    if (Platform.isAndroid) {
-      await SharePlus.instance.share(
-        ShareParams(
-          files: [XFile(path)],
-          text: _t('此记 · 数据备份'),
-          subject: _t('此记备份'),
-        ),
-      );
-    } else {
-      await Clipboard.setData(ClipboardData(text: path));
-      if (context.mounted) {
-        showToast(context, _t('备份已生成，路径已复制到剪贴板'));
+    try {
+      final path = await _runBackupOperation(context, state.createBackup);
+      if (!context.mounted) return;
+      if (Platform.isAndroid) {
+        await SharePlus.instance.share(
+          ShareParams(
+            files: [XFile(path)],
+            text: _t('此记 · 数据备份'),
+            subject: _t('此记备份'),
+          ),
+        );
+      } else {
+        await Clipboard.setData(ClipboardData(text: path));
+        if (context.mounted) {
+          showToast(context, _t('备份已生成，路径已复制到剪贴板'));
+        }
       }
+    } catch (error) {
+      if (context.mounted) showToast(context, _t('备份失败：{e}', {'e': error}));
     }
   }
 
@@ -784,10 +803,13 @@ class SettingsPage extends StatelessWidget {
       confirmLabel: _t('恢复'),
       danger: true,
     );
-    if (!ok) return;
-    await state.store.restoreBackup(file.path);
-    await state.reload();
-    if (context.mounted) showToast(context, _t('备份已恢复'));
+    if (!ok || !context.mounted) return;
+    try {
+      await _runBackupOperation(context, () => state.restoreBackup(file.path));
+      if (context.mounted) showToast(context, _t('备份已恢复'));
+    } catch (error) {
+      if (context.mounted) showToast(context, _t('恢复失败：{e}', {'e': error}));
+    }
   }
 
   Future<void> _importMarkdown(BuildContext context, AppState state) async {
@@ -810,7 +832,7 @@ class SettingsPage extends StatelessWidget {
           final note = await state.importDocx(bytes, file.name);
           if (note == null) throw const FormatException('DOCX');
         } else {
-          final content = utf8.decode(bytes, allowMalformed: true);
+          final content = decodeTextBytes(bytes);
           await state.importMarkdown(content: content, filename: file.name);
         }
         count++;
@@ -1036,29 +1058,30 @@ class _Card extends StatelessWidget {
             children: [
               Icon(icon, size: 15, color: c.accent),
               const SizedBox(width: 8),
-              Text(
-                title,
-                style: TextStyle(
-                  fontFamily: 'NotoSansSC',
-                  fontSize: 13.5,
-                  fontWeight: FontWeight.w600,
-                  color: c.ink,
-                ),
-              ),
-              const SizedBox(width: 10),
               Expanded(
-                child: Text(
-                  subtitle,
-                  // 英文副标题通常比中文长一倍，允许换行，避免被省略成
-                  // “Low-saturation paper tones, easy-…”。
-                  maxLines: 3,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    fontFamily: 'NotoSansSC',
-                    fontSize: 9.5,
-                    height: 1.35,
-                    color: c.inkMuted,
-                  ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      title,
+                      style: TextStyle(
+                        fontFamily: 'NotoSansSC',
+                        fontSize: 13.5,
+                        fontWeight: FontWeight.w600,
+                        color: c.ink,
+                      ),
+                    ),
+                    const SizedBox(height: 3),
+                    Text(
+                      subtitle,
+                      style: TextStyle(
+                        fontFamily: 'NotoSansSC',
+                        fontSize: 9.5,
+                        height: 1.35,
+                        color: c.inkMuted,
+                      ),
+                    ),
+                  ],
                 ),
               ),
             ],
@@ -1580,7 +1603,10 @@ class _AiCardState extends State<_AiCard> {
           ),
         ),
         const SizedBox(height: 10),
-        Row(
+        Wrap(
+          spacing: 10,
+          runSpacing: 4,
+          crossAxisAlignment: WrapCrossAlignment.center,
           children: [
             SoftButton(
               icon: _testing ? LucideIcons.loaderCircle : LucideIcons.zap,
@@ -1588,16 +1614,13 @@ class _AiCardState extends State<_AiCard> {
               dense: true,
               onPressed: _testing ? null : () => _test(context),
             ),
-            const SizedBox(width: 10),
-            Flexible(
-              child: Text(
-                _t('只发一句「收到」，用来确认地址、模型和 Key 都能用。'),
-                style: TextStyle(
-                  fontFamily: 'NotoSansSC',
-                  fontSize: 9,
-                  height: 1.5,
-                  color: c.inkMuted,
-                ),
+            Text(
+              _t('只发一句「收到」，用来确认地址、模型和 Key 都能用。'),
+              style: TextStyle(
+                fontFamily: 'NotoSansSC',
+                fontSize: 9,
+                height: 1.5,
+                color: c.inkMuted,
               ),
             ),
           ],
@@ -1778,7 +1801,7 @@ class _SyncCardState extends State<_SyncCard> {
       builder: (context) => const _Busy(),
     );
     try {
-      final file = File(await widget.state.store.createBackup());
+      final file = File(await widget.state.createBackup());
       final service = WebDavService(widget.state.settings.webdavSettings);
       await service.upload(file, name: p.basename(file.path));
       if (context.mounted) Navigator.of(context, rootNavigator: true).pop();
@@ -1873,8 +1896,7 @@ class _SyncCardState extends State<_SyncCard> {
         );
         busyOpen = true;
       }
-      await widget.state.store.restoreBackup(file.path);
-      await widget.state.reload();
+      await widget.state.restoreBackup(file.path);
       if (busyOpen && context.mounted) {
         Navigator.of(context, rootNavigator: true).pop();
         busyOpen = false;
@@ -1889,40 +1911,64 @@ class _SyncCardState extends State<_SyncCard> {
   }
 }
 
+Future<T> _runBackupOperation<T>(
+  BuildContext context,
+  Future<T> Function() action,
+) async {
+  final navigator = Navigator.of(context, rootNavigator: true);
+  final route = DialogRoute<void>(
+    context: context,
+    barrierDismissible: false,
+    builder: (_) => const _Busy(),
+  );
+  navigator.push(route);
+  try {
+    return await action();
+  } finally {
+    if (navigator.mounted && route.isActive) navigator.removeRoute(route);
+  }
+}
+
 class _Busy extends StatelessWidget {
   const _Busy();
 
   @override
   Widget build(BuildContext context) {
     final c = AppPalette.of(context);
-    return Dialog(
-      backgroundColor: Colors.transparent,
-      elevation: 0,
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 26, vertical: 22),
-        decoration: BoxDecoration(
-          color: c.surface,
-          borderRadius: BorderRadius.circular(14),
-          border: Border.all(color: c.line),
-        ),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            SizedBox(
-              width: 16,
-              height: 16,
-              child: CircularProgressIndicator(strokeWidth: 2, color: c.accent),
-            ),
-            const SizedBox(width: 14),
-            Text(
-              _t('正在处理备份…'),
-              style: TextStyle(
-                fontFamily: 'NotoSansSC',
-                fontSize: 12,
-                color: c.inkSoft,
+    return PopScope(
+      canPop: false,
+      child: Dialog(
+        backgroundColor: Colors.transparent,
+        elevation: 0,
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 26, vertical: 22),
+          decoration: BoxDecoration(
+            color: c.surface,
+            borderRadius: BorderRadius.circular(14),
+            border: Border.all(color: c.line),
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              SizedBox(
+                width: 16,
+                height: 16,
+                child: CircularProgressIndicator(
+                  strokeWidth: 2,
+                  color: c.accent,
+                ),
               ),
-            ),
-          ],
+              const SizedBox(width: 14),
+              Text(
+                _t('正在处理备份…'),
+                style: TextStyle(
+                  fontFamily: 'NotoSansSC',
+                  fontSize: 12,
+                  color: c.inkSoft,
+                ),
+              ),
+            ],
+          ),
         ),
       ),
     );
@@ -2048,13 +2094,16 @@ const Map<String, String> _en = <String, String>{
   '光标停在纸的中央，文字一行行推上来':
       'Keep the caret in the middle; text rises line by line',
   '段落聚焦': 'Paragraph focus',
-  '只留下正在写的那一段，其余文字轻轻淡去':
-      'Leave only the current paragraph clear',
+  '单行聚焦': 'Line focus',
+  '只突出光标所在的那一行，包括自动折行':
+      'Highlight the visual line at the caret, including wrapped lines',
+  '只留下正在写的那一段，其余文字轻轻淡去': 'Leave only the current paragraph clear',
+  '默认打开文风检查': 'Open style check by default',
+  '在桌面打开笔记时展开文风检查面板':
+      'Show the style check panel when opening a note on desktop',
   '文风检查': 'Style check',
-  '标出口水词、重复词和过长的句子':
-      'Flag filler words, repetition and long sentences',
-  '不是 KPI，只是给今天一个轻轻的落点':
-      'Not a KPI — just a gentle landing spot for today',
+  '标出口水词、重复词和过长的句子': 'Flag filler words, repetition and long sentences',
+  '不是 KPI，只是给今天一个轻轻的落点': 'Not a KPI — just a gentle landing spot for today',
   '每日目标': 'Daily goal',
   '{n} 字': '{n} words',
   '字': 'words',
@@ -2108,6 +2157,7 @@ const Map<String, String> _en = <String, String>{
   '当前数据会被覆盖。恢复前会自动再做一次备份。':
       'Current data will be overwritten. A fresh backup is made first.',
   '恢复': 'Restore',
+  '备份失败：{e}': 'Backup failed: {e}',
   '备份已恢复': 'Backup restored',
   'Markdown / 文本 / Word': 'Markdown / Text / Word',
   '导入了 {n} 篇，去「全部」里看看': 'Imported {n} notes — look under All',

@@ -80,19 +80,20 @@ class _CalendarPageState extends State<CalendarPage> {
   @override
   Widget build(BuildContext context) {
     final c = AppPalette.of(context);
-    final state = context.watch<AppState>();
+    final state = context.read<AppState>();
+    context.select<AppState, int>((state) => state.dataRevision);
+    final notes = state.activeNotes;
     final byDay = <String, List<NoteMeta>>{};
-    for (final n in state.activeNotes) {
+    for (final n in notes) {
       byDay.putIfAbsent(n.day, () => []).add(n);
     }
-    final monthNotes = state.activeNotes
-        .where((n) =>
-            parseDay(n.day).year == _month.year &&
-            parseDay(n.day).month == _month.month)
+    final monthPrefix = dayKey(_month).substring(0, 7);
+    final monthNotes = notes
+        .where((note) => note.day.startsWith(monthPrefix))
         .toList();
     final monthWords = monthNotes.fold(0, (s, n) => s + n.words);
     final selectedNotes = byDay[dayKey(_selected)] ?? const <NoteMeta>[];
-    final onThisDay = _onThisDay(state);
+    final onThisDay = _onThisDay(notes);
 
     final header = _CalendarHeader(
       month: _month,
@@ -200,9 +201,9 @@ class _CalendarPageState extends State<CalendarPage> {
     );
   }
 
-  Map<int, NoteMeta> _onThisDay(AppState state) {
+  Map<int, NoteMeta> _onThisDay(List<NoteMeta> notes) {
     final map = <int, NoteMeta>{};
-    for (final n in state.activeNotes) {
+    for (final n in notes) {
       final d = parseDay(n.day);
       if (d.month == _selected.month &&
           d.day == _selected.day &&
@@ -413,7 +414,9 @@ class _DayCell extends StatelessWidget {
   Widget build(BuildContext context) {
     final c = AppPalette.of(context);
     final words = notes.fold(0, (s, n) => s + n.words);
-    final intensity = math.min(words / 900.0, 1.0);
+    // 用开方而不是线性：写了几百字和写了几千字的差别要看得见，
+    // 但一两百字也不该淡到看不出来。
+    final intensity = words <= 0 ? 0.0 : math.sqrt(math.min(words / 2400.0, 1.0));
     Mood? mood;
     for (final n in notes) {
       final m = MoodX.fromScore(n.mood);
@@ -424,59 +427,82 @@ class _DayCell extends StatelessWidget {
     }
     return LayoutBuilder(
       builder: (context, constraints) {
-        // 手机 7 列时格子很窄；保持正方形才能放下日期与写作标记，
-        // 桌面宽格子仍用原来的 1.45 比例，日历不会突然变高。
         final compact = constraints.maxWidth < 72;
-        return AspectRatio(
-          aspectRatio: compact ? 0.82 : 1.45,
+        final scale = MediaQuery.textScalerOf(context);
+        final badgeSize = math.max(19.0, scale.scale(9.5) + 5);
+        final minHeight = 19 + badgeSize + scale.scale(7.5) * 1.8;
+        return SizedBox(
+          height: math.max(
+            constraints.maxWidth / (compact ? 0.82 : 1.45),
+            minHeight,
+          ),
           child: HoverBuilder(
             builder: (context, hovered, t) {
               return GestureDetector(
                 onTap: () => onTap(day),
                 child: AnimatedContainer(
-                  duration: Motion.fast,
+                  duration: Motion.durationOf(context, Motion.fast),
                   margin: const EdgeInsets.all(2),
                   padding: const EdgeInsets.fromLTRB(7, 5, 7, 5),
               decoration: BoxDecoration(
                 color: selected
                     ? c.accentSoft
                     : words > 0
-                        ? c.accent.withValues(alpha: 0.025 + intensity * 0.1)
+                        ? c.accent.withValues(alpha: 0.06 + intensity * 0.17)
                         : hovered
                             ? c.surfaceAlt
                             : Colors.transparent,
                 borderRadius: BorderRadius.circular(7),
                 border: Border.all(
+                  width: today && !selected ? 1.3 : 1,
                   color: selected
                       ? c.accent.withValues(alpha: 0.45)
-                      : hovered
-                          ? c.line
-                          : Colors.transparent,
+                      : today
+                          ? c.accent.withValues(alpha: 0.55)
+                          : hovered
+                              ? c.line
+                              : Colors.transparent,
                 ),
               ),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Container(
-                    width: 19,
-                    height: 19,
-                    alignment: Alignment.center,
-                    decoration: BoxDecoration(
-                      color: today ? c.accent : Colors.transparent,
-                      shape: BoxShape.circle,
-                    ),
-                    child: Text(
-                      '${day.day}',
-                      style: TextStyle(
-                        fontFamily: 'NotoSansSC',
-                        fontSize: 9.5,
-                        color: !inMonth
-                            ? c.inkMuted.withValues(alpha: 0.4)
-                            : today
-                                ? c.onAccent
-                                : c.inkSoft,
+                  Row(
+                    children: [
+                      Container(
+                        width: badgeSize,
+                        height: badgeSize,
+                        alignment: Alignment.center,
+                        decoration: BoxDecoration(
+                          color: today ? c.accent : Colors.transparent,
+                          shape: BoxShape.circle,
+                        ),
+                        child: Text(
+                          '${day.day}',
+                          style: TextStyle(
+                            fontFamily: 'NotoSansSC',
+                            fontSize: 9.5,
+                            fontWeight: today ? FontWeight.w600 : FontWeight.w400,
+                            color: !inMonth
+                                ? c.inkMuted.withValues(alpha: 0.4)
+                                : today
+                                    ? c.onAccent
+                                    : c.inkSoft,
+                          ),
+                        ),
                       ),
-                    ),
+                      const Spacer(),
+                      if (today && !compact)
+                        Text(
+                          tr('今天'),
+                          style: TextStyle(
+                            fontFamily: 'NotoSansSC',
+                            fontSize: 8,
+                            letterSpacing: 0.4,
+                            color: c.accent,
+                          ),
+                        ),
+                    ],
                   ),
                   const Spacer(),
                   if (notes.isNotEmpty)
@@ -492,24 +518,33 @@ class _DayCell extends StatelessWidget {
                               shape: BoxShape.circle,
                             ),
                           ),
-                        Text(
-                          '${notes.length}',
-                          style: TextStyle(
-                            fontFamily: 'NotoSansSC',
-                            fontSize: 7.5,
-                            color: c.inkMuted,
+                        Flexible(
+                          child: Text(
+                            compact
+                                ? '${notes.length}'
+                                : I18n.count(notes.length, '篇', 'note'),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontFamily: 'NotoSansSC',
+                              fontSize: 7.5,
+                              color: c.inkMuted,
+                            ),
                           ),
                         ),
                         if (!compact) ...[
-                          const Spacer(),
-                          Container(
-                            width: 12,
-                            height: 2,
-                            decoration: BoxDecoration(
-                              color: c.accent.withValues(
-                                alpha: 0.25 + intensity * 0.6,
+                          const SizedBox(width: 4),
+                          Expanded(
+                            child: Text(
+                              I18n.count(words, '字', 'word'),
+                              textAlign: TextAlign.right,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontFamily: 'NotoSansSC',
+                                fontSize: 7.5,
+                                color: c.inkMuted.withValues(alpha: 0.85),
                               ),
-                              borderRadius: BorderRadius.circular(2),
                             ),
                           ),
                         ],
@@ -553,25 +588,32 @@ class _DaySidebar extends StatelessWidget {
         children: [
           Row(
             children: [
-              Text(
-                _monthDay(selected),
-                style: TextStyle(
-                  fontFamily: I18n.isEn ? 'NotoSansSC' : 'WenKai',
-                  fontSize: 21,
-                  fontWeight: I18n.isEn ? FontWeight.w600 : null,
-                  color: c.ink,
+              Expanded(
+                child: Wrap(
+                  spacing: 7,
+                  runSpacing: 1,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    Text(
+                      _monthDay(selected),
+                      style: TextStyle(
+                        fontFamily: I18n.isEn ? 'NotoSansSC' : 'WenKai',
+                        fontSize: 21,
+                        fontWeight: I18n.isEn ? FontWeight.w600 : null,
+                        color: c.ink,
+                      ),
+                    ),
+                    Text(
+                      weekdayLabel(selected),
+                      style: TextStyle(
+                        fontFamily: 'NotoSansSC',
+                        fontSize: 9.5,
+                        color: c.inkMuted,
+                      ),
+                    ),
+                  ],
                 ),
               ),
-              const SizedBox(width: 7),
-              Text(
-                weekdayLabel(selected),
-                style: TextStyle(
-                  fontFamily: 'NotoSansSC',
-                  fontSize: 9.5,
-                  color: c.inkMuted,
-                ),
-              ),
-              const Spacer(),
               SoftIconButton(
                 icon: LucideIcons.penLine,
                 size: 28,

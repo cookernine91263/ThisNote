@@ -9,7 +9,6 @@ import 'package:flutter/rendering.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
-import 'package:provider/provider.dart';
 import 'package:share_plus/share_plus.dart';
 
 import '../../core/format.dart';
@@ -18,7 +17,8 @@ import '../../core/theme.dart';
 import '../../core/ui.dart';
 import '../../data/models.dart';
 import '../../data/repository.dart';
-import '../../state/app_state.dart';
+import '../../ink/ink_engine.dart';
+import '../../ink/ink_models.dart';
 import 'code_block.dart';
 import 'image_embed.dart';
 
@@ -141,16 +141,15 @@ class _Paper {
   };
 }
 
-Future<void> showPngExport(BuildContext context) async {
-  final state = context.read<AppState>();
-  final note = state.current;
-  if (note == null) return;
-  await state.saveNow();
-  if (!context.mounted) return;
+Future<void> showPngExport(
+  BuildContext context, {
+  required Note note,
+  required NoteStore store,
+}) async {
   await showDialog<void>(
     context: context,
     barrierColor: Colors.black.withValues(alpha: 0.40),
-    builder: (_) => _PngDialog(note: note, store: state.store),
+    builder: (_) => _PngDialog(note: note, store: store),
   );
 }
 
@@ -1205,6 +1204,18 @@ class NoteImageCard extends StatelessWidget {
     final title = note.title.trim().isEmpty ? _t('无题') : note.title.trim();
     final lines = _Lines(note.delta).parse();
     final date = dateLabel(note.createdAt);
+    final contentWidth = width - 84 * scale;
+    final textDirection = Directionality.of(context);
+    final textScaler = MediaQuery.textScalerOf(context);
+    final lineStarts = [for (final line in lines) line.offset];
+    final inkByLine = List<List<InkStroke>>.generate(
+      lines.length,
+      (_) => <InkStroke>[],
+    );
+    for (final stroke in note.ink) {
+      final index = inkLineIndexFor(lineStarts, stroke.anchor);
+      if (index >= 0) inkByLine[index].add(stroke);
+    }
     return Container(
       width: width,
       decoration: BoxDecoration(
@@ -1323,17 +1334,19 @@ class NoteImageCard extends StatelessWidget {
                 Container(height: 0.8, color: paper.line),
                 SizedBox(height: 18 * scale),
                 if (lines.isEmpty)
-                  Text(
-                    _t('这一页还没有字。'),
-                    style: TextStyle(
-                      fontFamily: 'NotoSerifSC',
-                      fontSize: 14 * scale,
-                      color: paper.soft,
-                    ),
-                  )
+                  _emptyView(paper, scale, contentWidth, note.ink)
                 else
                   for (var i = 0; i < lines.length; i++)
-                    _lineView(lines[i], paper, scale, lineKeys?.at(i)),
+                    _lineView(
+                      lines[i],
+                      paper,
+                      scale,
+                      key: lineKeys?.at(i),
+                      ink: inkByLine[i],
+                      maxWidth: contentWidth,
+                      textDirection: textDirection,
+                      textScaler: textScaler,
+                    ),
                 SizedBox(height: 28 * scale),
                 Row(
                   children: [
@@ -1374,7 +1387,45 @@ class NoteImageCard extends StatelessWidget {
     return parts.join(' · ');
   }
 
-  Widget _lineView(_Line line, _Paper paper, double scale, [Key? key]) {
+  Widget _lineView(
+    _Line line,
+    _Paper paper,
+    double scale, {
+    Key? key,
+    List<InkStroke> ink = const [],
+    required double maxWidth,
+    required TextDirection textDirection,
+    required TextScaler textScaler,
+  }) {
+    final content = switch (line.kind) {
+      _LineKind.code => _withInk(
+          _codeView(line, paper, scale),
+          ink,
+          maxWidth,
+          21 * scale,
+        ),
+      _LineKind.divider => _withInk(
+          _dividerView(paper, scale),
+          ink,
+          maxWidth,
+          12 * scale,
+        ),
+      _LineKind.image => _withInk(
+          _imageView(line, paper, scale),
+          ink,
+          maxWidth,
+          20 * scale,
+        ),
+      _LineKind.text => _textView(
+          line,
+          paper,
+          scale,
+          ink: ink,
+          maxWidth: maxWidth,
+          textDirection: textDirection,
+          textScaler: textScaler,
+        ),
+    };
     return Padding(
       key: key,
       padding: EdgeInsets.only(
@@ -1382,16 +1433,19 @@ class NoteImageCard extends StatelessWidget {
         bottom: (line.kind == _LineKind.text && line.header == null ? 10 : 14) *
             scale,
       ),
-      child: switch (line.kind) {
-        _LineKind.code => _codeView(line, paper, scale),
-        _LineKind.divider => _dividerView(paper, scale),
-        _LineKind.image => _imageView(line, paper, scale),
-        _LineKind.text => _textView(line, paper, scale),
-      },
+      child: content,
     );
   }
 
-  Widget _textView(_Line line, _Paper paper, double scale) {
+  Widget _textView(
+    _Line line,
+    _Paper paper,
+    double scale, {
+    required List<InkStroke> ink,
+    required double maxWidth,
+    required TextDirection textDirection,
+    required TextScaler textScaler,
+  }) {
     final header = int.tryParse(line.header ?? '');
     final base = _blockStyle(header, line.quote, paper, scale);
     final checked = line.list == 'checked';
@@ -1417,16 +1471,45 @@ class NoteImageCard extends StatelessWidget {
           ),
         ),
     ];
-    final text = Text.rich(
+    final align = switch (line.align) {
+      'center' => TextAlign.center,
+      'right' => TextAlign.right,
+      'justify' => TextAlign.justify,
+      _ => TextAlign.left,
+    };
+    final indent = (line.list != null ? 16 : 0) + line.indent * 18;
+    final textWidth = maxWidth - (line.quote ? 24 : indent) * scale;
+    final painter = _placeInk(
+      line: line,
+      spans: spans,
+      base: base,
+      ink: ink,
+      width: textWidth,
+      align: align,
+      textDirection: textDirection,
+      textScaler: textScaler,
+      prefixLength: prefix?.length ?? 0,
+    );
+    Widget text = Text.rich(
       TextSpan(children: spans),
       style: base,
-      textAlign: switch (line.align) {
-        'center' => TextAlign.center,
-        'right' => TextAlign.right,
-        'justify' => TextAlign.justify,
-        _ => TextAlign.left,
-      },
+      textAlign: align,
     );
+    if (painter.isNotEmpty) {
+      text = Stack(
+        clipBehavior: Clip.none,
+        children: [
+          text,
+          Positioned.fill(
+            child: IgnorePointer(
+              child: CustomPaint(
+                painter: _ExportInkPainter(painter, textWidth),
+              ),
+            ),
+          ),
+        ],
+      );
+    }
     if (line.quote) {
       return Container(
         padding: EdgeInsets.fromLTRB(12 * scale, 8 * scale, 12 * scale, 8 * scale),
@@ -1446,11 +1529,102 @@ class NoteImageCard extends StatelessWidget {
         child: text,
       );
     }
-    final indent = (line.list != null ? 16 : 0) + line.indent * 18;
     if (indent == 0) return text;
     return Padding(
       padding: EdgeInsets.only(left: indent * scale),
       child: text,
+    );
+  }
+
+  /// 用同一套样式排一遍文字，量出每笔墨迹落点在这一行里的确切位置。
+  List<_PlacedInk> _placeInk({
+    required _Line line,
+    required List<InlineSpan> spans,
+    required TextStyle base,
+    required List<InkStroke> ink,
+    required double width,
+    required TextAlign align,
+    required TextDirection textDirection,
+    required TextScaler textScaler,
+    required int prefixLength,
+  }) {
+    if (ink.isEmpty || width <= 1) return const [];
+    final textLength = prefixLength +
+        line.runs.fold<int>(0, (sum, run) => sum + run.text.length);
+    final painter = TextPainter(
+      text: TextSpan(style: base, children: spans),
+      textDirection: textDirection,
+      textAlign: align,
+      textScaler: textScaler,
+    )..layout(maxWidth: width);
+    final placed = <_PlacedInk>[];
+    for (final stroke in ink) {
+      final local =
+          (stroke.anchor - line.offset + prefixLength).clamp(0, textLength);
+      final position = TextPosition(offset: local);
+      final caret = painter.getOffsetForCaret(position, Rect.zero);
+      var height = painter.getFullHeightForCaret(position, Rect.zero);
+      if (height <= 0) height = painter.preferredLineHeight;
+      placed.add(_PlacedInk(stroke, caret, height));
+    }
+    painter.dispose();
+    return placed;
+  }
+
+  Widget _withInk(
+    Widget child,
+    List<InkStroke> ink,
+    double width,
+    double height,
+  ) {
+    if (ink.isEmpty || width <= 1) return child;
+    final placed = [
+      for (final stroke in ink) _PlacedInk(stroke, Offset.zero, height),
+    ];
+    return Stack(
+      clipBehavior: Clip.none,
+      children: [
+        child,
+        Positioned.fill(
+          child: IgnorePointer(
+            child: CustomPaint(painter: _ExportInkPainter(placed, width)),
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _emptyView(
+    _Paper paper,
+    double scale,
+    double width,
+    List<InkStroke> ink,
+  ) {
+    final text = Text(
+      _t('这一页还没有字。'),
+      style: TextStyle(
+        fontFamily: 'NotoSerifSC',
+        fontSize: 14 * scale,
+        color: paper.soft,
+      ),
+    );
+    if (ink.isEmpty) return text;
+    final height = 14 * scale * 1.9;
+    return Stack(
+      clipBehavior: Clip.none,
+      children: [
+        text,
+        Positioned.fill(
+          child: IgnorePointer(
+            child: CustomPaint(
+              painter: _ExportInkPainter([
+                for (final stroke in ink)
+                  _PlacedInk(stroke, Offset.zero, height),
+              ], width),
+            ),
+          ),
+        ),
+      ],
     );
   }
 
@@ -1746,6 +1920,35 @@ class NoteImageCard extends StatelessWidget {
 
 enum _LineKind { text, code, divider, image }
 
+class _PlacedInk {
+  const _PlacedInk(this.stroke, this.caret, this.height);
+
+  final InkStroke stroke;
+  final Offset caret;
+  final double height;
+}
+
+class _ExportInkPainter extends CustomPainter {
+  _ExportInkPainter(this.placed, this.width);
+
+  final List<_PlacedInk> placed;
+  final double width;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    for (final item in placed) {
+      paintInkStroke(
+        canvas,
+        item.stroke,
+        InkFrame(item.caret, width, item.height),
+      );
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _ExportInkPainter old) => true;
+}
+
 class _Run {
   const _Run(this.text, this.attrs);
   final String text;
@@ -1767,8 +1970,11 @@ class _Line {
     this.imagePath,
     this.imageWidth = 1,
     this.imageAlign = 'left',
+    this.offset = 0,
   });
 
+  /// 这一行开头的文档偏移，用来把墨迹挂回它当初落笔的那一行。
+  final int offset;
   final _LineKind kind;
   final List<_Run> runs;
   final String? header;
@@ -1799,12 +2005,16 @@ class _Lines {
     var legacyCode = false;
     var hadBreak = false;
     var ordered = 0;
+    var docOffset = 0;
+    var lineStart = 0;
 
     void flush() {
       final plain = runs.map((r) => r.text).join();
       if (legacyCode) {
         if (plain.trim().isNotEmpty) {
-          lines.add(_Line(kind: _LineKind.code, code: plain));
+          lines.add(
+            _Line(kind: _LineKind.code, code: plain, offset: lineStart),
+          );
         }
       } else if (runs.isNotEmpty ||
           header != null ||
@@ -1827,6 +2037,7 @@ class _Lines {
             listNumber: number,
             align: align,
             indent: indent,
+            offset: lineStart,
           ),
         );
       }
@@ -1858,52 +2069,57 @@ class _Lines {
       if (insert is String) {
         final parts = insert.split('\n');
         for (var i = 0; i < parts.length; i++) {
-          if (parts[i].isNotEmpty) {
-            runs.add(_Run(parts[i], attrs));
+          final part = parts[i];
+          if (part.isNotEmpty) {
+            runs.add(_Run(part, attrs));
           }
+          docOffset += part.length;
           if (i < parts.length - 1) {
             readBlock(attrs);
             hadBreak = true;
             flush();
+            docOffset += 1;
+            lineStart = docOffset;
           }
         }
         continue;
       }
       if (insert is! Map) continue;
+      flush();
+      lineStart = docOffset;
       final code = CodeBlockData.fromRaw(insert[codeBlockKey]);
       if (code != null) {
-        flush();
         lines.add(
           _Line(
             kind: _LineKind.code,
             code: code.code,
             language: code.language,
+            offset: docOffset,
           ),
         );
-        continue;
+      } else {
+        final path = insert['image'];
+        if (path is String && path.isNotEmpty) {
+          final width = double.tryParse(attrs[imageWidthKey]?.toString() ?? '');
+          lines.add(
+            _Line(
+              kind: _LineKind.image,
+              imagePath: path,
+              imageWidth: (width ?? 1).clamp(0.2, 1.0),
+              imageAlign: switch (attrs[imageAlignKey]?.toString()) {
+                'center' => 'center',
+                'right' => 'right',
+                _ => 'left',
+              },
+              offset: docOffset,
+            ),
+          );
+        } else if (insert['divider'] != null) {
+          lines.add(_Line(kind: _LineKind.divider, offset: docOffset));
+        }
       }
-      final path = insert['image'];
-      if (path is String && path.isNotEmpty) {
-        flush();
-        final width = double.tryParse(attrs[imageWidthKey]?.toString() ?? '');
-        lines.add(
-          _Line(
-            kind: _LineKind.image,
-            imagePath: path,
-            imageWidth: (width ?? 1).clamp(0.2, 1.0),
-            imageAlign: switch (attrs[imageAlignKey]?.toString()) {
-              'center' => 'center',
-              'right' => 'right',
-              _ => 'left',
-            },
-          ),
-        );
-        continue;
-      }
-      if (insert['divider'] != null) {
-        flush();
-        lines.add(_Line(kind: _LineKind.divider));
-      }
+      docOffset += 1;
+      lineStart = docOffset;
     }
     flush();
 
@@ -1921,6 +2137,7 @@ class _Lines {
             language: (previous.language ?? '').isNotEmpty
                 ? previous.language!
                 : (line.language ?? ''),
+            offset: previous.offset,
           ),
         );
       } else {

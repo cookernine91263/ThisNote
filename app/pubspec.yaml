@@ -1,7 +1,7 @@
 name: this_note
 description: "此记 · ThisNote — 安静而强大的本地优先写作空间"
 publish_to: 'none'
-version: 2.1.0+8
+version: 2.2.0+9
 
 environment:
   sdk: ^3.13.0
@@ -34,6 +34,8 @@ dependencies:
   archive: ^4.5.2
   xml: ^7.1.0
   http: ^1.6.0
+  # 国内老 txt 常见 GBK / GB18030 编码；UTF-8 解码失败时回退。
+  fast_gbk: ^1.0.0
 
   # design
   lucide_icons_flutter: ^4.0.1
@@ -49,6 +51,9 @@ dev_dependencies:
 
 # The upstream package force-bundles six unused variable-weight fonts.
 dependency_overrides:
+  # 长文性能：本地补丁按段落缓存 TextLine，避免每次按键重建整篇文档。
+  flutter_quill:
+    path: packages/flutter_quill
   lucide_icons_flutter:
     path: packages/lucide_icons_flutter
   # 上游 Windows 实现依赖 ATL；本地副本用 Win32 转换替代，普通 Build Tools 可编译。
@@ -59,6 +64,9 @@ flutter:
   uses-material-design: true
   assets:
     - assets/fonts/
+    - assets/board/white-paper.webp
+    - assets/brand/icon_256.png
+    - assets/brand/icon_dark_256.png
   fonts:
     - family: NotoSansSC
       fonts:

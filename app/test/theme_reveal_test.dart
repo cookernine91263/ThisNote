@@ -76,6 +76,34 @@ void main() {
     expect(appMode(), ThemeMode.light);
     expect(ThemeReveal.revealing.value, isFalse);
   });
+
+  testWidgets('reduced motion applies the theme without taking a screenshot',
+      (tester) async {
+    late BuildContext host;
+    await tester.pumpWidget(MaterialApp(
+      builder: (context, child) => MediaQuery(
+        data: MediaQuery.of(context).copyWith(disableAnimations: true),
+        child: RepaintBoundary(
+          key: ThemeReveal.rootKey,
+          child: child!,
+        ),
+      ),
+      home: Builder(builder: (context) {
+        host = context;
+        return const SizedBox.expand();
+      }),
+    ));
+    var applied = false;
+    await ThemeReveal.reveal(
+      context: host,
+      globalOrigin: Offset.zero,
+      apply: () async => applied = true,
+    );
+    expect(applied, isTrue);
+    expect(ThemeReveal.revealing.value, isFalse);
+    expect(findByType(), findsNothing);
+  });
+
 }
 
 Finder findByType() => find.byType(RawImage);

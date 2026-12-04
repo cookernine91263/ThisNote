@@ -6,14 +6,17 @@ import 'package:lucide_icons_flutter/lucide_icons.dart';
 import 'package:provider/provider.dart';
 import 'package:window_manager/window_manager.dart';
 
+import '../core/brand_icon.dart';
 import '../core/i18n.dart';
 import '../core/motion.dart';
+import '../core/responsive.dart';
 import '../core/theme.dart';
 import '../core/theme_reveal.dart';
 import '../core/ui.dart';
 import '../state/app_state.dart';
 import '../services/clipboard_image.dart';
 import '../services/file_drop.dart';
+import 'board/board_page.dart';
 import 'calendar_page.dart';
 import 'command_palette.dart';
 import 'editor/editor_page.dart';
@@ -22,7 +25,6 @@ import 'global_replace_dialog.dart';
 import 'mobile_nav.dart';
 import 'note_list.dart';
 import 'settings_page.dart';
-import 'splash.dart';
 import 'stats_page.dart';
 
 class AppShell extends StatefulWidget {
@@ -34,9 +36,12 @@ class AppShell extends StatefulWidget {
 
 class _AppShellState extends State<AppShell>
     with WindowListener, WidgetsBindingObserver {
+  bool _closing = false;
   bool _zen = false;
   bool _zenResetScheduled = false;
   bool _listCollapsed = false;
+  int _navigationRequest = 0;
+  final _primaryEditorKey = GlobalKey();
 
   @override
   void initState() {
@@ -75,14 +80,38 @@ class _AppShellState extends State<AppShell>
     }
   }
 
+  static const MethodChannel _taskChannel = MethodChannel('thisnote/task');
+
+  /// 返回键走到最外层时退到后台，而不是结束 Activity。
+  /// Activity 一结束，Flutter 引擎连同编辑现场一起销毁，再点开就得冷启动。
+  /// 搜索、多选、编辑器各有自己的 PopScope，轮不到这里接手。
+  @override
+  Future<bool> didPopRoute() async {
+    if (!mounted || !Platform.isAndroid) return false;
+    try {
+      await _taskChannel.invokeMethod<void>('moveTaskToBack');
+      return true;
+    } on PlatformException {
+      return false;
+    }
+  }
+
   /// 关窗先落盘再销毁，避免最后一句随窗口一起消失。
   @override
   Future<void> onWindowClose() async {
-    if (!mounted) return;
+    if (!mounted || _closing) return;
+    _closing = true;
+    final state = context.read<AppState>();
     try {
-      await context.read<AppState>().closeApp();
+      if (await state.closeApp()) {
+        await windowManager.destroy();
+      } else if (mounted) {
+        showToast(context, _t('有改动尚未保存，请先重试'), icon: LucideIcons.alertCircle);
+      }
+    } catch (error) {
+      if (mounted) showToast(context, _t('退出前保存失败：{error}', {'error': error}));
     } finally {
-      await windowManager.destroy();
+      _closing = false;
     }
   }
 
@@ -95,6 +124,7 @@ class _AppShellState extends State<AppShell>
       _toggleZen();
       return true;
     }
+    if (Navigator.of(context, rootNavigator: true).canPop()) return false;
     final keyboard = HardwareKeyboard.instance;
     if (keyboard.isAltPressed) {
       final state = context.read<AppState>();
@@ -110,7 +140,6 @@ class _AppShellState extends State<AppShell>
     if (!keyboard.isControlPressed && !keyboard.isMetaPressed) return false;
     // 有弹窗/面板在场时不抢键：否则在标签、链接或 AI 面板里按 Ctrl+N，
     // 会在背后新建笔记并释放当前编辑会话。
-    if (Navigator.of(context, rootNavigator: true).canPop()) return false;
     final state = context.read<AppState>();
     if (event.logicalKey == LogicalKeyboardKey.keyK) {
       showCommandPalette(context);
@@ -135,7 +164,12 @@ class _AppShellState extends State<AppShell>
         return true;
       }
     }
-    final session = state.session;
+    final secondary = state.secondarySession;
+    final session =
+        secondary != null &&
+            (secondary.editorFocus.hasFocus || secondary.titleFocus.hasFocus)
+        ? secondary
+        : state.session;
     if (event.logicalKey == LogicalKeyboardKey.keyV &&
         !keyboard.isShiftPressed) {
       // 剪贴板里只有图片时，Ctrl+V 直接贴图；有文字仍走普通粘贴。
@@ -193,9 +227,16 @@ class _AppShellState extends State<AppShell>
       !const ['calendar', 'stats', 'settings'].contains(view);
 
   /// 切换视图时同步退出专注，避免从设置/日历进入后再无入口返回。
-  void _goToView(String view) {
+  ///
+  /// 白板是整页画布：进去之前先把编辑器收掉，否则主区仍被编辑器占着。
+  Future<void> _goToView(String view) async {
+    final request = ++_navigationRequest;
     if (_zen && !_isWritingView(view)) {
       setState(() => _zen = false);
+    }
+    if (view == 'board') {
+      final closed = await context.read<AppState>().closeEditor();
+      if (!closed || !mounted || request != _navigationRequest) return;
     }
     context.read<AppState>().setView(view);
   }
@@ -220,7 +261,7 @@ class _AppShellState extends State<AppShell>
     final hasSecondary = context
         .select<AppState, bool>((value) => value.secondarySession != null);
     final width = MediaQuery.sizeOf(context).width;
-    final mobile = width < 900;
+    final mobile = Breakpoints.isMobile(width);
     final zen = _zen && currentId != null && _isWritingView(view);
     // 已经离开编辑器（比如从专注模式里按 Ctrl+,）时，把残留的专注状态收回去。
     if (_zen && !zen && !_zenResetScheduled) {
@@ -231,84 +272,108 @@ class _AppShellState extends State<AppShell>
       });
     }
 
-    if (mobile) return _MobileShell(state: state);
+    final body = mobile
+        ? _MobileShell(state: state, primaryEditorKey: _primaryEditorKey)
+        : _desktopShell(state, view, zen, hasSecondary: hasSecondary);
+    if (zen || !Platform.isWindows) return body;
+    return Material(
+      child: Column(
+        children: [
+          const WindowTitleBar(),
+          Expanded(child: body),
+        ],
+      ),
+    );
+  }
 
+  Widget _desktopShell(
+    AppState state,
+    String view,
+    bool zen, {
+    required bool hasSecondary,
+  }) {
     final showList =
         const ['today', 'all', 'time', 'favorites', 'tags', 'trash', 'search']
             .contains(view);
-    final main = _buildMain(state, zen, hasSecondary: hasSecondary);
-
+    final writing = showList || (view == 'board' && state.current != null);
+    final page = switch (view) {
+      'calendar' => const CalendarPage(),
+      'stats' => const StatsPage(),
+      'settings' => const SettingsPage(),
+      'board' when !writing => const BoardPage(),
+      _ => const SizedBox.shrink(),
+    };
+    final listWidth = MediaQuery.sizeOf(context).width < 1100 ? 278.0 : 304.0;
     return Focus(
       autofocus: true,
       child: Scaffold(
         backgroundColor: AppPalette.of(context).paper,
-        body: Column(
+        body: Row(
           children: [
-            if (!zen && Platform.isWindows) const WindowTitleBar(),
+            _AnimatedWidth(
+              visible: !zen,
+              width: 64,
+              child: _Rail(
+                zen: zen,
+                onPalette: () => showCommandPalette(context),
+                onToggleZen: _toggleZen,
+                onGo: _goToView,
+              ),
+            ),
+            _AnimatedWidth(
+              visible: !zen && showList && !_listCollapsed,
+              width: listWidth,
+              child: NoteListPanel(
+                width: listWidth,
+                active: !zen && showList && !_listCollapsed,
+                onCollapse: () => setState(() => _listCollapsed = true),
+              ),
+            ),
+            _AnimatedWidth(
+              visible: !zen && showList && _listCollapsed,
+              width: 22,
+              child: _CollapsedListHandle(
+                onExpand: () => setState(() => _listCollapsed = false),
+              ),
+            ),
             Expanded(
-              child: Row(
-                children: [
-                  _AnimatedWidth(
-                    visible: !zen,
-                    width: 76,
-                    child: _Rail(
-                      zen: zen,
-                      onPalette: () => showCommandPalette(context),
-                      onToggleZen: _toggleZen,
-                      onGo: _goToView,
-                    ),
-                  ),
-                  _AnimatedWidth(
-                    visible: !zen && showList && !_listCollapsed,
-                    width: 324,
-                    child: NoteListPanel(
-                      onCollapse: () =>
-                          setState(() => _listCollapsed = true),
-                    ),
-                  ),
-                  _AnimatedWidth(
-                    visible: !zen && showList && _listCollapsed,
-                    width: 22,
-                    child: _CollapsedListHandle(
-                      onExpand: () =>
-                          setState(() => _listCollapsed = false),
-                    ),
-                  ),
-                  Expanded(
-                    child: ColoredBox(
-                      color: AppPalette.of(context).paper,
-                      child: ClipRect(
-                        child: AnimatedSwitcher(
-                          duration: const Duration(milliseconds: 280),
-                          reverseDuration: const Duration(milliseconds: 220),
-                          switchInCurve: Curves.easeOutCubic,
-                          switchOutCurve: Curves.easeInCubic,
-                          layoutBuilder: (current, previous) =>
-                              current ?? const SizedBox.shrink(),
-                          transitionBuilder: (child, animation) {
-                            final slide = Tween<Offset>(
-                              begin: const Offset(0.018, 0),
-                              end: Offset.zero,
-                            ).animate(animation);
-                            return FadeTransition(
-                              opacity: animation,
-                              child: SlideTransition(
-                                position: slide,
-                                child: child,
-                              ),
-                            );
-                          },
-                          child: KeyedSubtree(
-                            key: ValueKey(
-                              '${state.view}-${state.current?.id ?? 'desk'}',
-                            ),
-                            child: main,
-                          ),
+              child: ClipRect(
+                child: Stack(
+                  fit: StackFit.expand,
+                  children: [
+                    Offstage(
+                      offstage: !writing,
+                      child: ExcludeFocus(
+                        excluding: !writing,
+                        child: TickerMode(
+                          enabled: writing,
+                          child: _buildWriting(state, zen, hasSecondary: hasSecondary),
                         ),
                       ),
                     ),
-                  ),
-                ],
+                    AnimatedSwitcher(
+                      duration: Motion.durationOf(context, Motion.base),
+                      switchInCurve: Motion.enter,
+                      layoutBuilder: (current, previous) => Stack(
+                        fit: StackFit.expand,
+                        children: [
+                          if (!writing)
+                            for (final page in previous)
+                              ExcludeSemantics(
+                                child: ExcludeFocus(
+                                  child: IgnorePointer(child: page),
+                                ),
+                              ),
+                          ?current,
+                        ],
+                      ),
+                      child: KeyedSubtree(
+                        key: ValueKey(writing ? 'writing' : view),
+                        child: page,
+                      ),
+                    ),
+                  ],
+                ),
               ),
             ),
           ],
@@ -317,57 +382,49 @@ class _AppShellState extends State<AppShell>
     );
   }
 
-  Widget _buildMain(
+  Widget _buildWriting(
     AppState state,
     bool zen, {
     required bool hasSecondary,
   }) {
-    switch (state.view) {
-      case 'calendar':
-        return const CalendarPage();
-      case 'stats':
-        return const StatsPage();
-      case 'settings':
-        return const SettingsPage();
-      default:
-        if (state.current != null) {
-          final primary = EditorPage(
-            mobile: false,
-            zen: zen,
-            onToggleZen: _toggleZen,
-          );
-          final secondary = state.secondarySession;
-          if (hasSecondary && secondary != null && !zen) {
-            return Row(
-              children: [
-                Expanded(child: primary),
-                Container(
-                  width: 1,
-                  color: AppPalette.of(context).line,
-                ),
-                Expanded(
-                  child: EditorPage(
-                    mobile: false,
-                    sessionOverride: secondary,
-                    secondary: true,
-                    onCloseSecondary: () => state.closeSecondary(),
-                  ),
-                ),
-              ],
-            );
-          }
-          return primary;
-        }
-        if (hasSecondary && state.secondarySession != null && !zen) {
-          return EditorPage(
-            mobile: false,
-            sessionOverride: state.secondarySession,
-            secondary: true,
-            onCloseSecondary: () => state.closeSecondary(),
-          );
-        }
-        return const EmptyDesk();
+    if (state.current != null) {
+      final primary = EditorPage(
+        key: _primaryEditorKey,
+        mobile: false,
+        zen: zen,
+        onToggleZen: _toggleZen,
+      );
+      final secondary = state.secondarySession;
+      if (hasSecondary && secondary != null && !zen) {
+        return Row(
+          children: [
+            Expanded(child: primary),
+            Container(
+              width: 1,
+              color: AppPalette.of(context).line,
+            ),
+            Expanded(
+              child: EditorPage(
+                mobile: false,
+                sessionOverride: secondary,
+                secondary: true,
+                onCloseSecondary: () => state.closeSecondary(),
+              ),
+            ),
+          ],
+        );
+      }
+      return primary;
     }
+    if (hasSecondary && state.secondarySession != null && !zen) {
+      return EditorPage(
+        mobile: false,
+        sessionOverride: state.secondarySession,
+        secondary: true,
+        onCloseSecondary: () => state.closeSecondary(),
+      );
+    }
+    return const EmptyDesk();
   }
 }
 
@@ -378,40 +435,75 @@ String _noteScope(String lastListView) =>
         ? lastListView
         : 'today';
 
-class _MobileShell extends StatelessWidget {
-  const _MobileShell({required this.state});
+class _MobileShell extends StatefulWidget {
+  const _MobileShell({required this.state, required this.primaryEditorKey});
+
   final AppState state;
+  final Key primaryEditorKey;
+
+  @override
+  State<_MobileShell> createState() => _MobileShellState();
+}
+
+class _MobileShellState extends State<_MobileShell> {
+  final Set<int> _visited = {};
 
   @override
   Widget build(BuildContext context) {
-    final c = AppPalette.of(context);
-    if (state.current != null) {
-      return EditorPage(
-        mobile: true,
-        onBack: () => state.closeEditor(),
-      );
-    }
+    final state = widget.state;
+    final editing = state.current != null;
     final tab = switch (state.view) {
-      'calendar' => 1,
-      'stats' => 2,
-      'settings' => 3,
+      'board' => 1,
+      'calendar' => 2,
+      'stats' => 3,
+      'settings' => 4,
       _ => 0,
     };
-    return Scaffold(
-      backgroundColor: c.paper,
-      body: IndexedStack(
-        index: tab,
-        children: const [
-          SafeArea(bottom: false, child: NoteListPanel(embedded: true)),
-          CalendarPage(mobile: true),
-          StatsPage(),
-          SettingsPage(),
-        ],
+    if (!editing) _visited.add(tab);
+    final pages = [
+      SafeArea(
+        bottom: false,
+        child: NoteListPanel(embedded: true, active: !editing && tab == 0),
       ),
-      bottomNavigationBar: LiquidNavBar(
+      const BoardPage(),
+      const Reveal(fade: false, child: CalendarPage(mobile: true)),
+      const Reveal(fade: false, child: StatsPage()),
+      const Reveal(fade: false, child: SettingsPage()),
+    ];
+    return Stack(
+      fit: StackFit.expand,
+      children: [
+        Offstage(
+          offstage: editing,
+          child: ExcludeFocus(
+            excluding: editing,
+            child: TickerMode(
+              enabled: !editing,
+              child: Scaffold(
+                backgroundColor: AppPalette.of(context).paper,
+                body: Stack(
+                  fit: StackFit.expand,
+                  children: [
+                    for (var index = 0; index < pages.length; index++)
+                      if (_visited.contains(index))
+                        Offstage(
+                          key: ValueKey(index),
+                          offstage: tab != index,
+                          child: TickerMode(
+                            enabled: tab == index,
+                            child: ExcludeFocus(
+                              excluding: tab != index,
+                              child: pages[index],
+                            ),
+                          ),
+                        ),
+                  ],
+                ),
+                bottomNavigationBar: LiquidNavBar(
         index: tab,
         items: [
           LiquidNavItem(icon: LucideIcons.notebook, label: _t('笔记')),
+          LiquidNavItem(icon: LucideIcons.layoutGrid, label: _t('白板')),
           LiquidNavItem(icon: LucideIcons.calendarDays, label: _t('日历')),
           LiquidNavItem(icon: LucideIcons.chartNoAxesColumn, label: _t('统计')),
           LiquidNavItem(icon: LucideIcons.settings, label: _t('我的')),
@@ -419,12 +511,15 @@ class _MobileShell extends StatelessWidget {
         onTap: (i) {
           switch (i) {
             case 1:
-              state.setView('calendar');
+              state.setView('board');
               break;
             case 2:
-              state.setView('stats');
+              state.setView('calendar');
               break;
             case 3:
+              state.setView('stats');
+              break;
+            case 4:
               state.setView('settings');
               break;
             default:
@@ -433,6 +528,17 @@ class _MobileShell extends StatelessWidget {
           }
         },
       ),
+              ),
+            ),
+          ),
+        ),
+        if (editing)
+          EditorPage(
+            key: widget.primaryEditorKey,
+            mobile: true,
+            onBack: state.closeEditor,
+          ),
+      ],
     );
   }
 }
@@ -498,14 +604,22 @@ class _AnimatedWidth extends StatelessWidget {
   Widget build(BuildContext context) {
     return ClipRect(
       child: AnimatedContainer(
-        duration: Motion.base,
+        duration: MediaQuery.disableAnimationsOf(context)
+            ? Duration.zero
+            : Motion.fast,
         curve: Motion.spring,
         width: visible ? width : 0,
         child: OverflowBox(
           alignment: Alignment.centerLeft,
           minWidth: width,
           maxWidth: width,
-          child: child,
+          child: ExcludeFocus(
+            excluding: !visible,
+            child: IgnorePointer(
+              ignoring: !visible,
+              child: TickerMode(enabled: visible, child: child),
+            ),
+          ),
         ),
       ),
     );
@@ -528,10 +642,12 @@ class _Rail extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final c = AppPalette.of(context);
-    final state = context.watch<AppState>();
-    final active = state.view;
+    final state = context.read<AppState>();
+    final (active, themeMode) = context.select<AppState, (String, ThemeMode)>(
+      (state) => (state.view, state.settings.themeMode),
+    );
     return Container(
-      width: 76,
+      width: 64,
       decoration: BoxDecoration(
         color: c.paper,
         border: Border(right: BorderSide(color: c.line)),
@@ -541,7 +657,7 @@ class _Rail extends StatelessWidget {
           const SizedBox(height: 16),
           Tooltip(
             message: _t('此记 · ThisNote'),
-            child: const Seal(size: 32, radius: 9),
+            child: const BrandIcon(size: 32),
           ),
           const SizedBox(height: 20),
           // 今日 / 全部 / 标签 已经是同一个列表页里的范围切换，
@@ -558,6 +674,13 @@ class _Rail extends StatelessWidget {
               'search',
             }.contains(active),
             onTap: () => onGo(_noteScope(state.listView)),
+          ),
+          _RailItem(
+            icon: LucideIcons.layoutGrid,
+            label: _t('白板'),
+            active: active == 'board',
+            onTap: () => onGo('board'),
+            tooltip: _t('白板 · 全部与各个世界'),
           ),
           _RailItem(
             icon: LucideIcons.calendarDays,
@@ -588,9 +711,9 @@ class _Rail extends StatelessWidget {
             tooltip: _t('专注模式 · Ctrl Shift F'),
           ),
           _RailItem(
-            icon: state.settings.themeMode == ThemeMode.dark
+            icon: themeMode == ThemeMode.dark
                 ? LucideIcons.moon
-                : state.settings.themeMode == ThemeMode.light
+                : themeMode == ThemeMode.light
                     ? LucideIcons.sun
                     : LucideIcons.sunMoon,
             label: _t('外观'),
@@ -666,10 +789,10 @@ class _RailItem extends StatelessWidget {
                 alignment: Alignment.centerLeft,
                 children: [
                   AnimatedContainer(
-                    duration: Motion.fast,
+                    duration: Motion.durationOf(context, Motion.fast),
                     width: 56,
                     height: 48,
-                    margin: const EdgeInsets.only(left: 10),
+                    margin: const EdgeInsets.only(left: 6),
                     decoration: BoxDecoration(
                       color: active
                           ? c.accentSoft
@@ -717,7 +840,7 @@ class _RailItem extends StatelessWidget {
                     ),
                   ),
                   AnimatedOpacity(
-                    duration: Motion.fast,
+                    duration: Motion.durationOf(context, Motion.fast),
                     opacity: active ? 1 : 0,
                     child: Container(
                       width: 2.5,
@@ -771,7 +894,12 @@ class _WindowTitleBarState extends State<WindowTitleBar> with WindowListener {
   @override
   Widget build(BuildContext context) {
     final c = AppPalette.of(context);
-    final state = context.watch<AppState>();
+    final current = context.select<AppState, (String, String)?>(
+      (state) {
+        final note = state.current;
+        return note == null ? null : (note.id, note.title.trim());
+      },
+    );
     return Container(
       height: 40,
       decoration: BoxDecoration(
@@ -795,7 +923,7 @@ class _WindowTitleBarState extends State<WindowTitleBar> with WindowListener {
                   padding: const EdgeInsets.only(left: 16),
                   child: Row(
                     children: [
-                      const Seal(size: 21, radius: 6),
+                      const BrandIcon(size: 21),
                       const SizedBox(width: 8),
                       Text(
                         _t('此记'),
@@ -818,18 +946,16 @@ class _WindowTitleBarState extends State<WindowTitleBar> with WindowListener {
                           ),
                         ),
                       ],
-                      if (state.current != null) ...[
+                      if (current != null) ...[
                         const SizedBox(width: 14),
                         Container(width: 1, height: 12, color: c.line),
                         const SizedBox(width: 14),
                         Expanded(
                           child: AnimatedSwitcher(
-                            duration: Motion.fast,
+                            duration: Motion.durationOf(context, Motion.fast),
                             child: Text(
-                              state.current!.title.trim().isEmpty
-                                  ? _t('无题')
-                                  : state.current!.title.trim(),
-                              key: ValueKey(state.current!.id),
+                              current.$2.isEmpty ? _t('无题') : current.$2,
+                              key: ValueKey(current.$1),
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
                               style: TextStyle(
@@ -899,7 +1025,7 @@ class _CaptionButton extends StatelessWidget {
           return GestureDetector(
             onTap: onTap,
             child: AnimatedContainer(
-              duration: Motion.fast,
+              duration: Motion.durationOf(context, Motion.fast),
               width: 44,
               height: 30,
               margin: const EdgeInsets.symmetric(horizontal: 1),
@@ -926,6 +1052,8 @@ class _CaptionButton extends StatelessWidget {
 
 /// 英文文案。键是界面里的中文原文，值是对应的英文。
 const Map<String, String> _en = <String, String>{
+  '有改动尚未保存，请先重试': 'Some changes could not be saved. Retry before closing.',
+  '退出前保存失败：{error}': 'Could not save before closing: {error}',
   // 侧边栏（76px，英文标签尽量不超过 8 个字符）
   '今日': 'Today',
   '全部': 'All',
@@ -939,9 +1067,11 @@ const Map<String, String> _en = <String, String>{
   '设置': 'Settings',
   // 移动端底部导航
   '笔记': 'Notes',
+  '白板': 'Board',
   '我的': 'Me',
   // 悬停提示
   '此记 · ThisNote': 'ThisNote',
+  '白板 · 全部与各个世界': 'Board · all notes and your worlds',
   '命令面板 · Ctrl K': 'Command palette · Ctrl K',
   '专注模式 · Ctrl Shift F': 'Focus mode · Ctrl Shift F',
   '切换外观': 'Toggle appearance',

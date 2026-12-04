@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 
 import '../core/format.dart';
 import '../core/i18n.dart';
+import '../ink/ink_models.dart';
 
 /// 只影响显示文案，枚举的 key / 分数 / id 一律不动，存档格式保持稳定。
 const _kindEn = <String, String>{
@@ -171,7 +172,8 @@ class NoteMeta {
   String? folderId;
   int sortOrder;
 
-  String get excerpt => preview.isNotEmpty ? preview : excerptOf(text);
+  /// 列表与白板卡片用的摘要。走 [excerptOf] 是为了把图片等嵌入的占位符滤掉。
+  String get excerpt => excerptOf(preview.isNotEmpty ? preview : text);
   bool get isTrashed => deletedAt != null;
 
   Map<String, dynamic> toJson() => {
@@ -352,6 +354,7 @@ class Note {
     this.scrollOffset = 0,
     this.folderId,
     this.sortOrder = 0,
+    this.ink = const [],
     required this.day,
   });
 
@@ -384,6 +387,9 @@ class Note {
   String day;
   String? folderId;
   int sortOrder;
+
+  /// 直接画在文章上的墨迹，导出长图时跟着正文一起排。
+  List<InkStroke> ink;
 
   String get excerpt => excerptOf(text);
   bool get isTrashed => deletedAt != null;
@@ -441,6 +447,8 @@ class Note {
         'cursorOffset': cursorOffset,
         'scrollOffset': scrollOffset,
         'delta': delta,
+        if (ink.isNotEmpty)
+          'ink': [for (final stroke in ink) stroke.toJson()],
       };
 
   factory Note.fromJson(Map<String, dynamic> j) => Note(
@@ -472,6 +480,7 @@ class Note {
         day: (j['day'] as String?) ?? dayKey(DateTime.now()),
         folderId: j['folderId'] as String?,
         sortOrder: (j['sortOrder'] as int?) ?? 0,
+        ink: inkStrokesFromJson(j['ink']),
       );
 }
 
@@ -483,6 +492,8 @@ class JournalEntry {
     required this.delta,
     required this.text,
     required this.savedAt,
+    this.ink = const [],
+    this.hasInk = true,
   });
 
   final String id;
@@ -490,6 +501,8 @@ class JournalEntry {
   final List<dynamic> delta;
   final String text;
   final DateTime savedAt;
+  final List<InkStroke> ink;
+  final bool hasInk;
 
   Map<String, dynamic> toJson() => {
         'id': id,
@@ -497,6 +510,8 @@ class JournalEntry {
         'delta': delta,
         'text': text,
         'savedAt': savedAt.toIso8601String(),
+        if (hasInk)
+          'ink': [for (final stroke in ink) stroke.toJson()],
       };
 
   factory JournalEntry.fromJson(Map<String, dynamic> json) => JournalEntry(
@@ -507,6 +522,8 @@ class JournalEntry {
         savedAt:
             DateTime.tryParse(json['savedAt'] as String? ?? '') ??
                 DateTime.now(),
+        ink: inkStrokesFromJson(json['ink']),
+        hasInk: json['ink'] is List,
       );
 }
 
@@ -766,6 +783,8 @@ class CustomFont {
       );
 }
 
+enum EditorFocusMode { off, paragraph, line }
+
 class AppSettings {
   AppSettings({
     this.themeMode = ThemeMode.light,
@@ -780,7 +799,7 @@ class AppSettings {
     this.letterSpacing = 0.15,
     this.dailyGoal = 500,
     this.typewriter = false,
-    this.paragraphFocus = false,
+    this.editorFocusMode = EditorFocusMode.off,
     this.styleCheck = false,
     this.lockEnabled = false,
     this.pinHash,
@@ -788,6 +807,7 @@ class AppSettings {
     this.onboardingDone = false,
     this.lastView = 'today',
     this.lastListView = 'today',
+    this.lastNoteId,
     this.sort = 'updated',
     this.savedColors = const [],
     this.customFonts = const [],
@@ -809,7 +829,7 @@ class AppSettings {
   double letterSpacing;
   int dailyGoal;
   bool typewriter;
-  bool paragraphFocus;
+  EditorFocusMode editorFocusMode;
   bool styleCheck;
   bool lockEnabled;
   String? pinHash;
@@ -819,6 +839,9 @@ class AppSettings {
 
   /// 手机底部「笔记」tab 上次停留的列表视图（today / all / tags / trash / search）。
   String lastListView;
+
+  /// 离开时正在写的那篇。进程被系统回收后重新打开，直接回到这篇。
+  String? lastNoteId;
   String sort;
   List<String> savedColors;
   List<CustomFont> customFonts;
@@ -841,7 +864,8 @@ class AppSettings {
         'letterSpacing': letterSpacing,
         'dailyGoal': dailyGoal,
         'typewriter': typewriter,
-        'paragraphFocus': paragraphFocus,
+        'editorFocusMode': editorFocusMode.name,
+        'paragraphFocus': editorFocusMode == EditorFocusMode.paragraph,
         'styleCheck': styleCheck,
         'lockEnabled': lockEnabled,
         'pinHash': pinHash,
@@ -849,6 +873,7 @@ class AppSettings {
         'onboardingDone': onboardingDone,
         'lastView': lastView,
         'lastListView': lastListView,
+        'lastNoteId': lastNoteId,
         'sort': sort,
         'savedColors': savedColors,
         'customFonts': customFonts.map((e) => e.toJson()).toList(),
@@ -873,7 +898,14 @@ class AppSettings {
         letterSpacing: ((j['letterSpacing'] as num?) ?? 0.15).toDouble(),
         dailyGoal: (j['dailyGoal'] as int?) ?? 500,
         typewriter: (j['typewriter'] as bool?) ?? false,
-        paragraphFocus: (j['paragraphFocus'] as bool?) ?? false,
+        editorFocusMode: switch (j['editorFocusMode']) {
+          'off' => EditorFocusMode.off,
+          'paragraph' => EditorFocusMode.paragraph,
+          'line' => EditorFocusMode.line,
+          _ => j['paragraphFocus'] == true
+              ? EditorFocusMode.paragraph
+              : EditorFocusMode.off,
+        },
         styleCheck: (j['styleCheck'] as bool?) ?? false,
         lockEnabled: (j['lockEnabled'] as bool?) ?? false,
         pinHash: j['pinHash'] as String?,
@@ -881,6 +913,7 @@ class AppSettings {
         onboardingDone: (j['onboardingDone'] as bool?) ?? false,
         lastView: (j['lastView'] as String?) ?? 'today',
         lastListView: (j['lastListView'] as String?) ?? 'today',
+        lastNoteId: j['lastNoteId'] as String?,
         sort: (j['sort'] as String?) ?? 'updated',
         savedColors: (j['savedColors'] as List?)
                 ?.whereType<String>()

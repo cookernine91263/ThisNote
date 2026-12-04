@@ -36,6 +36,10 @@ class ThemeReveal {
     required Offset globalOrigin,
     required Future<void> Function() apply,
   }) async {
+    if (MediaQuery.disableAnimationsOf(context)) {
+      await apply();
+      return;
+    }
     if (_busy) {
       // 上一次揭示还在扩散：直接换主题，不再叠一层截图。
       await apply();
@@ -51,8 +55,10 @@ class ThemeReveal {
       }
       final size = object.size;
       final origin = object.globalToLocal(globalOrigin);
-      final ratio =
-          (MediaQuery.maybeDevicePixelRatioOf(context) ?? 1.0).clamp(1.0, 2.0);
+      final ratio = math.min(
+        (MediaQuery.maybeDevicePixelRatioOf(context) ?? 1.0).clamp(1.0, 2.0),
+        2200 / math.max(size.longestSide, 1),
+      );
       ui.Image? image;
       try {
         image = await object.toImage(pixelRatio: ratio);
@@ -148,7 +154,7 @@ class _RevealOverlay extends StatefulWidget {
 
 class _RevealOverlayState extends State<_RevealOverlay>
     with SingleTickerProviderStateMixin {
-  static const Duration _duration = Duration(milliseconds: 680);
+  static const Duration _duration = Duration(milliseconds: 260);
 
   _Shot? _current;
   double _reachSquared = 1;

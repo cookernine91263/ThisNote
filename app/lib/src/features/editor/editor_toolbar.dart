@@ -5,6 +5,7 @@ import 'package:lucide_icons_flutter/lucide_icons.dart';
 import 'package:path/path.dart' as p;
 import 'package:provider/provider.dart';
 
+import '../../core/action_sheet.dart';
 import '../../core/i18n.dart';
 import '../../core/motion.dart';
 import '../../core/theme.dart';
@@ -21,6 +22,8 @@ import 'note_fonts.dart';
 /// 文案以中文为源，英文放在 [_en] 里。工具栏按钮窄，标签只取短的词，
 /// 完整的说法放进 tooltip。
 const Map<String, String> _en = <String, String>{
+  '更多格式': 'More formatting',
+  '字体': 'Font',
   '撤销 · Ctrl Z': 'Undo · Ctrl Z',
   '重做 · Ctrl Y': 'Redo · Ctrl Y',
   '正文': 'Body',
@@ -54,6 +57,7 @@ const Map<String, String> _en = <String, String>{
   '表格': 'Table',
   '链接': 'Link',
   '插入图片': 'Insert image',
+  '手写批注 · 直接在文章上画': 'Ink · draw directly on the page',
   '粘贴图片（来自剪贴板）': 'Paste image (from clipboard)',
   '分隔线': 'Divider',
   'AI 助手 · 润色 / 续写 / 起标题': 'AI assistant · polish / continue / title',
@@ -77,21 +81,25 @@ class EditorToolbar extends StatelessWidget {
     required this.session,
     super.key,
     this.mobile = false,
+    this.floatingPanels = false,
   });
 
   final QuillController controller;
   final EditorSession session;
   final bool mobile;
+  final bool floatingPanels;
 
   @override
   Widget build(BuildContext context) {
     final c = AppPalette.of(context);
     return AnimatedBuilder(
-      animation: controller,
+      animation: Listenable.merge([controller, session]),
       builder: (context, _) {
         final style = controller.getSelectionStyle();
         final attrs = style.attributes;
-        final customFonts = context.watch<AppState>().settings.customFonts;
+        final customFonts = context.select(
+          (AppState state) => state.settings.customFonts,
+        );
         bool has(String key) => attrs.containsKey(key);
         final header = attrs[Attribute.header.key]?.value;
         final list = attrs[Attribute.list.key]?.value;
@@ -340,6 +348,12 @@ class EditorToolbar extends StatelessWidget {
             onPressed: () => _insertImage(context),
           ),
           _ToolButton(
+            icon: LucideIcons.penTool,
+            tooltip: _t('手写批注 · 直接在文章上画'),
+            active: session.inkMode,
+            onPressed: () => session.toggleInkMode(),
+          ),
+          _ToolButton(
             icon: LucideIcons.clipboardPaste,
             tooltip: _t('粘贴图片（来自剪贴板）'),
             onPressed: () => _pasteImage(context),
@@ -354,7 +368,8 @@ class EditorToolbar extends StatelessWidget {
             icon: LucideIcons.sparkles,
             tooltip: _t('AI 助手 · 润色 / 续写 / 起标题'),
             active: session.aiOpen,
-            onPressed: () => openAiChat(context, session),
+            onPressed: () =>
+                openAiChat(context, session, floating: floatingPanels),
           ),
           _HuaziButton(
             active: huazi,
@@ -367,25 +382,20 @@ class EditorToolbar extends StatelessWidget {
           ),
         ];
 
+        if (mobile) return _mobileToolbar(context, children);
         final bar = Container(
-          height: mobile ? 46 : 40,
+          height: 40,
           decoration: BoxDecoration(
             color: c.surface,
-            borderRadius:
-                mobile ? BorderRadius.zero : BorderRadius.circular(12),
-            border: mobile
-                ? Border(top: BorderSide(color: c.line))
-                : Border.all(color: c.line),
-            boxShadow: mobile
-                ? null
-                : [
-                    BoxShadow(
-                      color:
-                          c.shadow.withValues(alpha: c.isDark ? 0.24 : 0.045),
-                      blurRadius: 12,
-                      offset: const Offset(0, 3),
-                    ),
-                  ],
+            borderRadius: BorderRadius.circular(12),
+            border: Border.all(color: c.line),
+            boxShadow: [
+              BoxShadow(
+                color: c.shadow.withValues(alpha: c.isDark ? 0.24 : 0.045),
+                blurRadius: 12,
+                offset: const Offset(0, 3),
+              ),
+            ],
           ),
           clipBehavior: Clip.antiAlias,
           child: ScrollConfiguration(
@@ -394,18 +404,114 @@ class EditorToolbar extends StatelessWidget {
             ),
             child: SingleChildScrollView(
               scrollDirection: Axis.horizontal,
-              padding: EdgeInsets.symmetric(horizontal: mobile ? 8 : 14),
+              padding: const EdgeInsets.symmetric(horizontal: 14),
               child: Row(children: children),
             ),
           ),
         );
-        if (mobile) return bar;
         // 桌面上把工具栏收成一张圆角的小卡片，别再横着切满一条。
         return Padding(
           padding: const EdgeInsets.fromLTRB(18, 8, 18, 4),
           child: bar,
         );
       },
+    );
+  }
+
+  Widget _mobileToolbar(BuildContext context, List<Widget> tools) {
+    final palette = AppPalette.of(context);
+    const primary = [
+      LucideIcons.undo2,
+      LucideIcons.redo2,
+      LucideIcons.bold,
+      LucideIcons.italic,
+      LucideIcons.underline,
+    ];
+    final buttons = tools.whereType<_ToolButton>();
+    return Container(
+      height: 48,
+      padding: const EdgeInsets.symmetric(horizontal: 8),
+      decoration: BoxDecoration(
+        color: palette.surface,
+        border: Border(top: BorderSide(color: palette.line)),
+      ),
+      child: Row(
+        children: [
+          Expanded(
+            child: SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              child: Row(
+                children: [
+                  for (final tool in buttons)
+                    if (primary.contains(tool.icon))
+                      SoftIconButton(
+                        icon: tool.icon,
+                        tooltip: tool.tooltip,
+                        active: tool.active,
+                        size: 44,
+                        onPressed: tool.onPressed,
+                      ),
+                ],
+              ),
+            ),
+          ),
+          SoftIconButton(
+            icon: LucideIcons.ellipsis,
+            tooltip: _t('更多格式'),
+            size: 44,
+            onPressed: () async {
+              final action = await showActionSheet<VoidCallback>(
+                context,
+                builder: (sheetContext) {
+                  void select(VoidCallback? action) =>
+                      Navigator.of(sheetContext).pop(action);
+                  return ListView(
+                    shrinkWrap: true,
+                    padding: const EdgeInsets.only(bottom: 8),
+                    children: [
+                      for (final tool in tools)
+                        switch (tool) {
+                          _ToolButton() when !primary.contains(tool.icon) => ListTile(
+                            leading: Icon(tool.icon),
+                            title: Text(tool.tooltip.split(' · ').first),
+                            selected: tool.active,
+                            enabled: tool.onPressed != null,
+                            onTap: () => select(tool.onPressed),
+                          ),
+                          _MenuChip() => ExpansionTile(
+                            title: Text(tool.tooltip),
+                            initiallyExpanded: tool.label != null,
+                            children: [
+                              for (final item in tool.menu)
+                                ListTile(
+                                  leading: item.icon == null ? null : Icon(item.icon),
+                                  title: Text(item.label),
+                                  onTap: () => select(item.onTap),
+                                ),
+                            ],
+                          ),
+                          _FontChip() => ListTile(
+                            leading: const Icon(LucideIcons.type),
+                            title: Text(_t('字体')),
+                            trailing: Text(tool.label),
+                            onTap: () => select(tool.onTap),
+                          ),
+                          _HuaziButton() => ListTile(
+                            leading: const Icon(LucideIcons.sparkles),
+                            title: Text(_t('花字')),
+                            onTap: () => select(tool.onPressed),
+                          ),
+                          _ => const SizedBox.shrink(),
+                        },
+                    ],
+                  );
+                },
+              );
+              if (context.mounted) action?.call();
+            },
+          ),
+        ],
+      ),
     );
   }
 

@@ -4,12 +4,12 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 
+import '../core/brand_icon.dart';
 import '../core/i18n.dart';
 import '../core/motion.dart';
 import '../core/theme.dart';
 import '../core/ui.dart';
 import '../state/app_state.dart';
-import 'splash.dart';
 
 /// 文案以中文为源，英文放在 [_en] 里。
 const Map<String, String> _en = <String, String>{
@@ -108,7 +108,7 @@ class _LockScreenState extends State<LockScreen>
                 child: Column(
                   mainAxisSize: MainAxisSize.min,
                   children: [
-                    const Seal(size: 52, radius: 14),
+                    const BrandIcon(size: 52),
                     const SizedBox(height: 22),
                     Text(
                       _t('此记已上锁'),

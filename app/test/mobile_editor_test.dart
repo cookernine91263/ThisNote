@@ -6,6 +6,7 @@ import 'package:provider/provider.dart';
 import 'package:this_note/src/core/theme.dart';
 import 'package:this_note/src/data/repository.dart';
 import 'package:this_note/src/features/editor/editor_page.dart';
+import 'package:this_note/src/features/editor/ink_palette.dart';
 import 'package:this_note/src/state/app_state.dart';
 
 /// 手机窄屏上的编辑器：不能再出现 release 里的灰色错误块。
@@ -42,6 +43,35 @@ void main() {
     );
     await tester.pumpAndSettle();
     expect(tester.takeException(), isNull, reason: 'editor build');
+
+    expect(find.byTooltip('加粗 · Ctrl B'), findsOneWidget);
+    await tester.tap(find.byTooltip('更多格式'));
+    await tester.pumpAndSettle();
+    await tester.scrollUntilVisible(
+      find.text('手写批注'),
+      150,
+      scrollable: find.descendant(
+        of: find.byType(BottomSheet),
+        matching: find.byType(Scrollable),
+      ).first,
+    );
+    expect(find.text('手写批注').hitTestable(), findsOneWidget);
+    Navigator.of(tester.element(find.text('手写批注'))).pop();
+    await tester.pumpAndSettle();
+
+    tester.view.physicalSize = const Size(1600, 720);
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull, reason: 'landscape editor');
+    expect(find.byTooltip('更多格式'), findsOneWidget);
+    tester.view.physicalSize = const Size(720, 1600);
+    await tester.pumpAndSettle();
+
+    state.session!.toggleInkMode(true);
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull, reason: 'ink palette at 360dp');
+    expect(find.byType(InkPalette), findsOneWidget);
+    state.session!.toggleInkMode(false);
+    await tester.pumpAndSettle();
 
     await tester.runAsync(() => state.trashNote('seed-welcome'));
     await tester.pumpAndSettle();

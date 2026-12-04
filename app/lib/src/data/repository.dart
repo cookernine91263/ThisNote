@@ -9,6 +9,7 @@ import 'package:path_provider/path_provider.dart';
 
 import '../core/format.dart';
 import '../data/activity.dart';
+import '../data/board_models.dart';
 import '../data/models.dart';
 import '../data/templates.dart';
 
@@ -37,7 +38,8 @@ class NoteStore {
     if (override != null && override.trim().isNotEmpty) {
       return Directory(override.trim());
     }
-    final appData = Platform.environment['APPDATA'] ??
+    final appData =
+        Platform.environment['APPDATA'] ??
         Platform.environment['LOCALAPPDATA'] ??
         Directory.current.path;
     return Directory(p.join(appData, 'ThisNote', 'data'));
@@ -106,37 +108,19 @@ class NoteStore {
   File get _libraryFile => File(p.join(root.path, 'library.json'));
   File get _settingsFile => File(p.join(root.path, 'settings.json'));
   File get _foldersFile => File(p.join(root.path, 'folders.json'));
+  File get _boardsFile => File(p.join(root.path, _boardsFileName));
   File get _activityFile => File(p.join(root.path, 'activity.json'));
   File get _templatesFile => File(p.join(root.path, 'templates.json'));
-
-  /// 先读正文，读不出来再退到上一次写入留下的 .bak。
-  Future<String?> _readWithBackup(File file) async {
-    for (final f in [file, File('${file.path}.bak')]) {
-      try {
-        if (!await f.exists()) continue;
-        final raw = await f.readAsString();
-        if (raw.trim().isNotEmpty) return raw;
-      } catch (_) {
-        // 损坏就试下一个
-      }
-    }
-    return null;
-  }
 
   File _noteFile(String id) => File(p.join(notesDir.path, '$id.json'));
 
   Future<List<NoteMeta>> loadLibrary() async {
-    final raw = await _readWithBackup(_libraryFile);
-    if (raw != null) {
-      try {
-        final list = (jsonDecode(raw) as List).cast<Map<String, dynamic>>();
-        final metas = list.map(NoteMeta.fromJson).toList();
-        if (metas.isNotEmpty) return _sorted(metas);
-      } catch (_) {
-        // 损坏则从 note 文件重建
-      }
-    }
-    return rebuildLibrary();
+    final metas = await _readWithBackup(
+      _libraryFile,
+      (raw) => _decodeList(raw, NoteMeta.fromJson),
+    );
+    if (metas == null || metas.isEmpty) return rebuildLibrary();
+    return _sorted(metas);
   }
 
   Future<List<NoteMeta>> rebuildLibrary() async {
@@ -145,7 +129,8 @@ class NoteStore {
       await for (final entity in notesDir.list()) {
         if (entity is! File || !entity.path.endsWith('.json')) continue;
         try {
-          final j = jsonDecode(await entity.readAsString()) as Map<String, dynamic>;
+          final j =
+              jsonDecode(await entity.readAsString()) as Map<String, dynamic>;
           metas.add(Note.fromJson(j).toMeta());
         } catch (_) {}
       }
@@ -168,8 +153,7 @@ class NoteStore {
     await _writeAtomic(_libraryFile, raw);
   }
 
-  File _indexTextFile(String id) =>
-      File(p.join(indexTextDir.path, '$id.txt'));
+  File _indexTextFile(String id) => File(p.join(indexTextDir.path, '$id.txt'));
 
   Future<Map<String, String>> loadIndexTexts() {
     final path = indexTextDir.path;
@@ -202,14 +186,11 @@ class NoteStore {
   }
 
   Future<List<Folder>> loadFolders() async {
-    final raw = await _readWithBackup(_foldersFile);
-    if (raw == null) return [];
-    try {
-      final list = (jsonDecode(raw) as List).cast<Map<String, dynamic>>();
-      return list.map(Folder.fromJson).toList();
-    } catch (_) {
-      return [];
-    }
+    return await _readWithBackup(
+          _foldersFile,
+          (raw) => _decodeList(raw, Folder.fromJson),
+        ) ??
+        [];
   }
 
   Future<void> persistFolders(List<Folder> folders) async {
@@ -219,21 +200,19 @@ class NoteStore {
     );
   }
 
-  Future<Note?> loadNote(String id) async {
-    // 主文件可能是写到一半断电留下的半截 JSON，这种情况也要退到 .bak。
-    final file = _noteFile(id);
-    for (final candidate in [file, File('${file.path}.bak')]) {
-      try {
-        if (!await candidate.exists()) continue;
-        final raw = await candidate.readAsString();
-        if (raw.trim().isEmpty) continue;
-        return Note.fromJson(jsonDecode(raw) as Map<String, dynamic>);
-      } catch (_) {
-        // 换下一个候选
-      }
-    }
-    return null;
+  Future<List<Board>> loadBoards() async {
+    return await _readWithBackup(_boardsFile, _decodeBoards) ?? [];
   }
+
+  Future<void> persistBoards(List<Board> boards) async {
+    await _writeAtomic(
+      _boardsFile,
+      jsonEncode(boards.map((e) => e.toJson()).toList()),
+    );
+  }
+
+  Future<Note?> loadNote(String id) =>
+      _readWithBackup(_noteFile(id), (raw) => Note.fromJson(_decodeMap(raw)));
 
   Future<void> saveNote(Note note) async {
     await _writeAtomic(_noteFile(note.id), jsonEncode(note.toJson()));
@@ -260,24 +239,15 @@ class NoteStore {
   File _conversationFile(String noteId) =>
       File(p.join(conversationsDir.path, '$noteId.json'));
 
-  Future<AiConversation?> loadConversation(String noteId) async {
-    final raw = await _readWithBackup(_conversationFile(noteId));
-    if (raw == null) return null;
-    try {
-      return AiConversation.fromJson(
-        noteId,
-        jsonDecode(raw) as Map<String, dynamic>,
-      );
-    } catch (_) {
-      return null;
-    }
-  }
+  Future<AiConversation?> loadConversation(String noteId) => _readWithBackup(
+    _conversationFile(noteId),
+    (raw) => AiConversation.fromJson(noteId, _decodeMap(raw)),
+  );
 
-  Future<void> saveConversation(AiConversation conversation) =>
-      _writeAtomic(
-        _conversationFile(conversation.noteId),
-        jsonEncode(conversation.toJson()),
-      );
+  Future<void> saveConversation(AiConversation conversation) => _writeAtomic(
+    _conversationFile(conversation.noteId),
+    jsonEncode(conversation.toJson()),
+  );
 
   Future<void> deleteConversation(String noteId) async {
     final file = _conversationFile(noteId);
@@ -322,7 +292,8 @@ class NoteStore {
     await for (final entity in dir.list()) {
       if (entity is! File || !entity.path.endsWith('.json')) continue;
       try {
-        final j = jsonDecode(await entity.readAsString()) as Map<String, dynamic>;
+        final j =
+            jsonDecode(await entity.readAsString()) as Map<String, dynamic>;
         result.add(Snapshot.fromJson(j));
       } catch (_) {}
     }
@@ -332,7 +303,8 @@ class NoteStore {
 
   Future<String> saveAsset(Uint8List bytes, String ext) async {
     final safeExt = ext.replaceAll('.', '').toLowerCase();
-    final name = '${DateTime.now().microsecondsSinceEpoch}_${bytes.length}.$safeExt';
+    final name =
+        '${DateTime.now().microsecondsSinceEpoch}_${bytes.length}.$safeExt';
     final f = File(p.join(assetsDir.path, name));
     await f.writeAsBytes(bytes, flush: true);
     return 'assets/$name';
@@ -373,31 +345,27 @@ class NoteStore {
   }
 
   Future<AppSettings> loadSettings() async {
-    final raw = await _readWithBackup(_settingsFile);
-    if (raw == null) return AppSettings();
-    try {
-      return AppSettings.fromJsonString(raw);
-    } catch (_) {
-      return AppSettings();
-    }
+    return await _readWithBackup(
+          _settingsFile,
+          (raw) => AppSettings.fromJson(_decodeMap(raw)),
+        ) ??
+        AppSettings();
   }
 
   Future<ActivityLog> loadActivity() async {
-    return ActivityLog.decode(await _readWithBackup(_activityFile));
+    return await _readWithBackup(
+          _activityFile,
+          (raw) => ActivityLog.fromJson(_decodeMap(raw)),
+        ) ??
+        ActivityLog();
   }
 
   Future<List<UserTemplate>> loadTemplates() async {
-    final raw = await _readWithBackup(_templatesFile);
-    if (raw == null) return [];
-    try {
-      final list = (jsonDecode(raw) as List).cast<Map<String, dynamic>>();
-      return list
-          .map(UserTemplate.fromJson)
-          .where((template) => template.valid)
-          .toList();
-    } catch (_) {
-      return [];
-    }
+    final templates = await _readWithBackup(
+      _templatesFile,
+      (raw) => _decodeList(raw, UserTemplate.fromJson),
+    );
+    return templates?.where((template) => template.valid).toList() ?? [];
   }
 
   File _journalFile(String id) => File(p.join(journalDir.path, '$id.json'));
@@ -483,14 +451,27 @@ class NoteStore {
   }
 
   /// 从 zip 恢复（覆盖当前数据，恢复前会自动做一次备份）。
-  Future<int> restoreBackup(String zipPath) {
+  Future<int> restoreBackup(
+    String zipPath, {
+    Future<void> Function()? beforeCommit,
+  }) async {
     final path = root.path;
-    return Isolate.run(() => _restoreBackupAt(path, zipPath));
+    final staged = await Isolate.run(() => _stageBackupAt(path, zipPath));
+    try {
+      await beforeCommit?.call();
+      await flushWrites();
+    } catch (_) {
+      await _cleanStaging(Directory(staged.path));
+      rethrow;
+    }
+    await Isolate.run(() => _commitBackupAt(path, staged.path));
+    return staged.count;
   }
 
   /// 同一个文件的写入串行执行：切换视图、改设置都可能连续触发保存，
   /// 两个写入共用 settings.json.tmp 时会在 Windows 上抢同一个重命名。
-  static final Map<String, Future<void>> _writeChains = <String, Future<void>>{};
+  static final Map<String, Future<void>> _writeChains =
+      <String, Future<void>>{};
 
   Future<void> _writeAtomic(File file, String content) {
     final key = file.path;
@@ -517,22 +498,57 @@ class NoteStore {
     );
     await tmp.writeAsString(content, flush: true);
     if (await file.exists()) {
-      // 先把旧文件留成 .bak：删旧名和改名之间若断电，还能从 .bak 读回上一版。
+      // 先把旧文件留成 .bak。Windows 上 copy 要再写一遍正文；同一卷内
+      // rename 几乎不花时间，长文自动保存的磁盘压力会小很多。
+      final bak = File('${file.path}.bak');
       try {
-        await file.copy('${file.path}.bak');
-      } catch (_) {}
-      try {
-        await file.delete();
-      } catch (_) {}
+        try {
+          if (await bak.exists()) await bak.delete();
+        } catch (_) {}
+        await file.rename(bak.path);
+      } catch (_) {
+        // rename 失败（跨卷、被占用）时退回复制，至少保住备份。
+        try {
+          await file.copy(bak.path);
+          await file.delete();
+        } catch (_) {}
+      }
     }
     try {
       await tmp.rename(file.path);
-    } on PathNotFoundException {
-      // 数据目录可能在写入途中被删除（测试清理、用户手动删库）。
-      // 这是一个已排队的异步写，不再把错误抛给上层。
+    } catch (_) {
+      if (await tmp.exists()) await tmp.delete();
+      rethrow;
     }
   }
 }
+
+/// 旧版写入失败时，文件可能仍是可读的 UTF-8，但正文已经截断。
+Future<T?> _readWithBackup<T>(File file, T Function(String) decode) async {
+  for (final candidate in [file, File('${file.path}.bak')]) {
+    try {
+      if (!await candidate.exists()) continue;
+      return decode(await candidate.readAsString());
+    } catch (_) {
+      // 读取或解析失败时尝试上一个版本。
+    }
+  }
+  return null;
+}
+
+Map<String, dynamic> _decodeMap(String raw) =>
+    jsonDecode(raw) as Map<String, dynamic>;
+
+List<T> _decodeList<T>(String raw, T Function(Map<String, dynamic>) fromJson) =>
+    (jsonDecode(raw) as List)
+        .cast<Map<String, dynamic>>()
+        .map(fromJson)
+        .toList();
+
+List<Board> _decodeBoards(String raw) => _decodeList(
+  raw,
+  Board.fromJson,
+).where((board) => board.id.isNotEmpty).toList();
 
 Future<Map<String, String>> _loadIndexAt(String dirPath) async {
   final result = <String, String>{};
@@ -541,8 +557,8 @@ Future<Map<String, String>> _loadIndexAt(String dirPath) async {
   await for (final entity in dir.list()) {
     if (entity is! File || !entity.path.endsWith('.txt')) continue;
     try {
-      result[p.basenameWithoutExtension(entity.path)] =
-          await entity.readAsString();
+      result[p.basenameWithoutExtension(entity.path)] = await entity
+          .readAsString();
     } catch (_) {
       // 单个索引损坏时退回全文重建。
     }
@@ -578,29 +594,23 @@ Future<String> _createBackupAt(String rootPath) async {
     }
   }
 
-  for (final entry in const {
-    'notes': 'notes',
-    'assets': 'assets',
-    'history': 'history',
-    'fonts': 'fonts',
-    'conversations': 'conversations',
-    'index': 'index',
-    'journal': 'journal',
-  }.entries) {
-    await addDirectory(entry.key, entry.value);
+  for (final name in _backupDirectories) {
+    await addDirectory(name, name);
   }
-  for (final name in const [
-    'library.json',
-    'settings.json',
-    'folders.json',
-    'activity.json',
-    'templates.json',
-  ]) {
+  for (final name in _backupFiles) {
     final file = File(p.join(root.path, name));
     if (!await file.exists()) continue;
     final data = await file.readAsBytes();
     archive.addFile(ArchiveFile(name, data.length, data));
   }
+  final boardsFile = File(p.join(root.path, _boardsFileName));
+  final boards = await _readWithBackup(boardsFile, (raw) {
+    _decodeBoards(raw);
+    return raw;
+  });
+  final boardData = utf8.encode(boards ?? '[]');
+  // An explicit empty list can clear boards. Legacy archives skipped this file.
+  archive.addFile(ArchiveFile(_boardsFileName, boardData.length, boardData));
   final manifest = utf8.encode(
     jsonEncode({
       'app': 'ThisNote',
@@ -622,35 +632,176 @@ Future<String> _createBackupAt(String rootPath) async {
   return out.path;
 }
 
-Future<int> _restoreBackupAt(String rootPath, String zipPath) async {
-  await _createBackupAt(rootPath);
-  final root = Directory(rootPath);
+const _backupDirectories = {
+  'notes',
+  'assets',
+  'history',
+  'fonts',
+  'conversations',
+  'index',
+  'journal',
+};
+const _backupFiles = {
+  'library.json',
+  'settings.json',
+  'folders.json',
+  'activity.json',
+  'templates.json',
+};
+const _boardsFileName = 'boards.json';
+
+Future<({String path, int count})> _stageBackupAt(
+  String rootPath,
+  String zipPath,
+) async {
   final bytes = await File(zipPath).readAsBytes();
-  final archive = ZipDecoder().decodeBytes(bytes);
-  var count = 0;
-  for (final file in archive) {
-    if (!file.isFile) continue;
-    final name = file.name.replaceAll('\\', '/');
-    if (name == 'backup-manifest.json') continue;
-    final isRootFile = const {
-      'library.json',
-      'settings.json',
-      'folders.json',
-      'activity.json',
-      'templates.json',
-    }.contains(name);
-    final isFolderFile = name.startsWith('notes/') ||
-        name.startsWith('assets/') ||
-        name.startsWith('fonts/') ||
-        name.startsWith('history/') ||
-        name.startsWith('conversations/') ||
-        name.startsWith('index/') ||
-        name.startsWith('journal/');
-    if (!isRootFile && !isFolderFile) continue;
-    final out = File(p.join(root.path, name));
-    await out.create(recursive: true);
-    await out.writeAsBytes(file.content as List<int>, flush: true);
-    count++;
+  final archive = ZipDecoder().decodeBytes(bytes, verify: true);
+  final staging = await Directory(rootPath).createTemp('.restore-');
+  final incoming = Directory(p.join(staging.path, 'incoming'));
+  try {
+    for (final name in [..._backupDirectories, 'index/text']) {
+      await Directory(p.join(incoming.path, name)).create(recursive: true);
+    }
+    final paths = <String>{};
+    for (final entry in archive.files) {
+      if (!entry.isFile || entry.name == 'backup-manifest.json') continue;
+      final path = entry.name.replaceAll('\\', '/');
+      final parts = path.split('/');
+      final allowed = parts.length == 1
+          ? _backupFiles.contains(path) || path == _boardsFileName
+          : _backupDirectories.contains(parts.first);
+      if (!allowed ||
+          entry.isSymbolicLink ||
+          parts.any(
+            (part) =>
+                part.isEmpty ||
+                part == '.' ||
+                part == '..' ||
+                part.contains(':') ||
+                part.endsWith('.') ||
+                part.endsWith(' '),
+          ) ||
+          !paths.add(path.toLowerCase())) {
+        throw const FormatException('Invalid backup file');
+      }
+      final out = File(p.joinAll([incoming.path, ...parts]));
+      await out.parent.create(recursive: true);
+      await out.writeAsBytes(entry.content, flush: true);
+    }
+
+    final library = File(p.join(incoming.path, 'library.json'));
+    if (!await library.exists()) {
+      throw const FormatException('Missing backup library');
+    }
+    final metadata = (jsonDecode(await library.readAsString()) as List)
+        .cast<Map<String, dynamic>>()
+        .map(NoteMeta.fromJson);
+    final ids = <String>{};
+    final store = NoteStore(rootOverride: incoming.path);
+    // loadNote also accepts the previous atomic revision from old archives.
+    store.notesDir = Directory(p.join(incoming.path, 'notes'));
+    for (final note in metadata) {
+      final id = note.id;
+      if (id.isEmpty ||
+          RegExp(r'[/\\:]').hasMatch(id) ||
+          id == '.' ||
+          id == '..' ||
+          !ids.add(id.toLowerCase())) {
+        throw const FormatException('Invalid backup note ID');
+      }
+      if ((await store.loadNote(id))?.id != id) {
+        throw const FormatException('Missing or invalid backup note');
+      }
+    }
+    for (final name in _backupFiles.where((name) => name != 'library.json')) {
+      final file = File(p.join(incoming.path, name));
+      if (await file.exists()) jsonDecode(await file.readAsString());
+    }
+    final boardFile = File(p.join(incoming.path, _boardsFileName));
+    if (await boardFile.exists()) _decodeBoards(await boardFile.readAsString());
+
+    return (path: staging.path, count: paths.length);
+  } catch (_) {
+    await _cleanStaging(staging);
+    rethrow;
   }
-  return count;
+}
+
+Future<void> _commitBackupAt(String rootPath, String stagingPath) async {
+  final staging = Directory(stagingPath);
+  final incoming = Directory(p.join(stagingPath, 'incoming'));
+  final previous = Directory(p.join(stagingPath, 'previous'));
+  var keepRollback = false;
+  try {
+    await _createBackupAt(rootPath);
+    await previous.create();
+    final moved = <String>[];
+    final installed = <String>[];
+    final files = [
+      ..._backupFiles,
+      if (await File(p.join(incoming.path, _boardsFileName)).exists())
+        _boardsFileName,
+    ];
+    final managed = [
+      ..._backupDirectories,
+      ...files,
+      for (final name in files) '$name.bak',
+    ];
+    try {
+      for (final name in managed) {
+        final target = p.join(rootPath, name);
+        if (await FileSystemEntity.type(target) ==
+            FileSystemEntityType.notFound) {
+          continue;
+        }
+        await _renameBackupEntry(target, p.join(previous.path, name));
+        moved.add(name);
+      }
+      final incomingFiles = [
+        for (final name in files)
+          if (await File(p.join(incoming.path, name)).exists()) name,
+      ];
+      for (final name in [..._backupDirectories, ...incomingFiles]) {
+        await _renameBackupEntry(
+          p.join(incoming.path, name),
+          p.join(rootPath, name),
+        );
+        installed.add(name);
+      }
+    } catch (_) {
+      keepRollback = true;
+      for (final name in installed.reversed) {
+        await _renameBackupEntry(
+          p.join(rootPath, name),
+          p.join(incoming.path, name),
+        );
+      }
+      for (final name in moved.reversed) {
+        await _renameBackupEntry(
+          p.join(previous.path, name),
+          p.join(rootPath, name),
+        );
+      }
+      keepRollback = false;
+      rethrow;
+    }
+  } finally {
+    if (!keepRollback) await _cleanStaging(staging);
+  }
+}
+
+Future<void> _cleanStaging(Directory staging) async {
+  try {
+    await staging.delete(recursive: true);
+  } on FileSystemException {
+    // Cleanup does not change the result of the restore.
+  }
+}
+
+Future<void> _renameBackupEntry(String source, String target) async {
+  if (await FileSystemEntity.isDirectory(source)) {
+    await Directory(source).rename(target);
+  } else {
+    await File(source).rename(target);
+  }
 }

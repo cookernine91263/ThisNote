@@ -21,6 +21,9 @@ class AiChatController extends ChangeNotifier {
   AiConversation? _conversation;
   AiService? _service;
   bool _loading = false;
+  bool _stopped = false;
+  Future<void>? _loadFuture;
+  Future<void> _writes = Future<void>.value();
   bool _busy = false;
   bool _disposed = false;
   String _streamingText = '';
@@ -50,19 +53,26 @@ class AiChatController extends ChangeNotifier {
     return '${DateTime.now().microsecondsSinceEpoch}_$_seq';
   }
 
-  Future<void> load() async {
-    if (_disposed || _loading) return;
+  Future<void> load() {
+    if (_disposed || _stopped || _conversation != null) {
+      return Future<void>.value();
+    }
+    return _loadFuture ??= _load();
+  }
+
+  Future<void> _load() async {
+    final generation = _generation;
     _loading = true;
     _notify();
+    AiConversation? loaded;
     try {
-      _conversation = await store.loadConversation(noteId) ??
-          AiConversation(noteId: noteId);
-    } catch (_) {
-      _conversation = AiConversation(noteId: noteId);
+      loaded = await store.loadConversation(noteId);
+    } catch (_) {}
+    if (!_disposed && !_stopped && generation == _generation) {
+      _conversation = loaded ?? AiConversation(noteId: noteId);
+      _loading = false;
+      _notify();
     }
-    if (_disposed) return;
-    _loading = false;
-    _notify();
   }
 
   Future<void> send({
@@ -73,10 +83,15 @@ class AiChatController extends ChangeNotifier {
     int? quoteStart,
     int? quoteEnd,
     int? revision,
+    void Function()? onAccepted,
   }) async {
     final text = prompt.trim();
-    if (_busy || text.isEmpty) return;
-    if (_conversation == null) await load();
+    if (_busy || _disposed || _stopped || text.isEmpty) return;
+    final pendingGeneration = _generation;
+    await load();
+    if (_busy || _disposed || _stopped || pendingGeneration != _generation) {
+      return;
+    }
     final conversation = _conversation!;
     final generation = ++_generation;
 
@@ -105,6 +120,7 @@ class AiChatController extends ChangeNotifier {
     _busy = true;
     _streamingText = '';
     _error = null;
+    onAccepted?.call();
     _notify();
     unawaited(_persist());
 
@@ -212,14 +228,17 @@ class AiChatController extends ChangeNotifier {
   }
 
   Future<void> clear() async {
+    if (_stopped || _disposed) return;
     cancel();
     _generation++;
     _busy = false;
+    _loading = false;
     _conversation = AiConversation(noteId: noteId);
     _streamingText = '';
     _error = null;
+    final deletion = _enqueueWrite(() => store.deleteConversation(noteId));
     _notify();
-    await store.deleteConversation(noteId);
+    await deletion;
   }
 
   Future<void> retryLast() async {
@@ -230,10 +249,12 @@ class AiChatController extends ChangeNotifier {
       (e) => e.role == AiRole.user,
     );
     if (index < 0) return;
+    final generation = _generation;
     final user = conversation.messages[index];
     conversation.messages.removeRange(index, conversation.messages.length);
     _notify();
     await _persist();
+    if (_generation != generation || _stopped || _disposed) return;
     await send(
       prompt: user.text,
       action: user.action,
@@ -283,14 +304,27 @@ class AiChatController extends ChangeNotifier {
     }
   }
 
+  Future<void> _enqueueWrite(Future<void> Function() write) {
+    final next = _writes.then((_) => write());
+    _writes = next.catchError((Object _) {});
+    return next;
+  }
+
   Future<void> _persist() async {
-    if (_disposed) return;
     final conversation = _conversation;
-    if (conversation == null) return;
+    if (_disposed || _stopped || conversation == null) return;
     conversation.updatedAt = DateTime.now();
+    final snapshot = AiConversation.fromJson(noteId, conversation.toJson());
     try {
-      await store.saveConversation(conversation);
+      await _enqueueWrite(() => store.saveConversation(snapshot));
     } catch (_) {}
+  }
+
+  Future<void> stopAndDrain() async {
+    _stopped = true;
+    _generation++;
+    cancel();
+    await _writes;
   }
 
   @override
