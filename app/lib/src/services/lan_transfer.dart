@@ -9,6 +9,10 @@ import 'package:flutter/foundation.dart';
 /// 局域网互传的固定发现端口。实际接收端口由系统分配，发现协议会把它带给对方。
 const int lanDiscoveryPort = 47822;
 
+/// 接收端的首选 TCP 端口。固定端口让手动填写更省事，也方便防火墙放行；
+/// 被占用时退回系统分配的空闲端口。
+const int lanTransferPort = 47821;
+
 const String _discoveryToken = 'THISNOTE-DISCOVER-1';
 const String _appToken = 'ThisNote-LAN-1';
 
@@ -114,12 +118,17 @@ class LanTransferService extends ChangeNotifier {
     _code = _newCode();
     _received.clear();
     try {
-      _server = await HttpServer.bind(InternetAddress.anyIPv4, 0);
-    } catch (e) {
-      _code = '';
-      _port = 0;
-      notifyListeners();
-      throw LanTransferException(LanTransferError.server, '$e');
+      _server = await HttpServer.bind(InternetAddress.anyIPv4, lanTransferPort);
+    } catch (_) {
+      // 固定端口被别的程序占用时退回系统分配，发现协议仍会带上真实端口。
+      try {
+        _server = await HttpServer.bind(InternetAddress.anyIPv4, 0);
+      } catch (e) {
+        _code = '';
+        _port = 0;
+        notifyListeners();
+        throw LanTransferException(LanTransferError.server, '$e');
+      }
     }
     _port = _server!.port;
     _httpSub = _server!.listen(
@@ -336,12 +345,14 @@ class LanDiscovery {
       });
       final data = utf8.encode(_discoveryToken);
       // 同时发到全局广播和本机各网卡的 /24 定向广播；有些路由器只放行其中一种。
+      final subnets = <String>[];
       final targets = <String>{'255.255.255.255'};
       for (final address in self) {
         final parts = address.split('.');
-        if (parts.length == 4) {
-          targets.add('${parts[0]}.${parts[1]}.${parts[2]}.255');
-        }
+        if (parts.length != 4) continue;
+        final prefix = '${parts[0]}.${parts[1]}.${parts[2]}';
+        subnets.add(prefix);
+        targets.add('$prefix.255');
       }
       void sendDiscovery() {
         for (final target in targets) {
@@ -354,6 +365,16 @@ class LanDiscovery {
       }
 
       sendDiscovery();
+      // 有些路由器会过滤广播，但普通单播可以通；再把同一网段的地址挨个问一遍。
+      for (final prefix in subnets) {
+        for (var host = 1; host <= 254; host++) {
+          final target = '$prefix.$host';
+          if (self.contains(target)) continue;
+          try {
+            socket.send(data, InternetAddress(target), lanDiscoveryPort);
+          } catch (_) {}
+        }
+      }
       // 有些 Android / 路由器会丢掉第一个广播包，隔一会儿再发一次。
       await Future<void>.delayed(const Duration(milliseconds: 350));
       sendDiscovery();

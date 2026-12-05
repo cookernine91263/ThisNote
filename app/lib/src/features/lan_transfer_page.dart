@@ -30,11 +30,12 @@ const Map<String, String> _en = <String, String>{
   '扫描': 'Scan',
   '重新扫描': 'Scan again',
   '正在查找同一 Wi-Fi 下的设备…': 'Looking for devices on this Wi-Fi…',
-  '没有找到设备。确认另一台设备打开了「接收」，或手动填写地址。': 'No devices found. Make sure Receive is on for the other device, or enter its address manually.',
+  '没有找到设备。本机地址：{ips}。请确认手机与电脑在同一网段，且路由器没有开启 AP 隔离。': 'No devices found. This device: {ips}. Make sure both are on the same subnet and that AP/client isolation is off on the router.',
   '手动连接': 'Connect manually',
-  '例如 192.168.1.5:47821': 'e.g. 192.168.1.5:47821',
+  '例如 192.168.1.5:47821（端口可省略）': 'e.g. 192.168.1.5:47821 (port optional)',
   '连接': 'Connect',
-  '地址格式应为 IP:端口，例如 192.168.1.5:47821': 'Use IP:port, e.g. 192.168.1.5:47821',
+  '地址格式应为 IP:端口，例如 192.168.1.5:47821（端口可省略）':
+      'Use IP:port, e.g. 192.168.1.5:47821 (port optional)',
   '输入配对码': 'Enter pairing code',
   '在「{name}」上显示的 6 位数字': 'The 6-digit code shown on "{name}"',
   '配对码不正确': 'The pairing code is not correct',
@@ -51,7 +52,8 @@ const Map<String, String> _en = <String, String>{
   '本机地址': 'This device',
   '复制地址': 'Copy address',
   '已复制地址': 'Address copied',
-  '首次使用时系统可能会询问是否允许访问网络，请选择允许。': 'The system may ask for network permission the first time — choose Allow.',
+  '网络自检：在手机浏览器打开上面的地址；如果打不开，说明两台设备之间被路由器隔离或防火墙拦截，不是此记的问题。': 'Network check: open the address above in the phone browser. If it will not load, the router or a firewall is isolating the two devices — not ThisNote.',
+  '首次使用如弹出防火墙提示请允许；部分安全软件（如 360、火绒）也会拦截局域网连接。': 'Allow the firewall prompt on first use. Some security suites (360, Huorong) also block LAN connections.',
   '最近收到': 'Recently received',
   '收到 {n} 篇，来自「{name}」': 'Received {n} from "{name}"',
   '{name} · {n} 篇 · {time}': '{name} · {n} · {time}',
@@ -60,8 +62,11 @@ const Map<String, String> _en = <String, String>{
   '开启后，配对码会显示在这里。': 'Turn it on and the pairing code will appear here.',
   '接收已关闭': 'Receiving stopped',
   '无法开启接收：{error}': 'Could not start receiving: {error}',
-  '无法连接到对方，请确认两台设备在同一个 Wi-Fi': 'Could not reach the other device. Check that both are on the same Wi-Fi.',
-  '连接超时': 'The connection timed out',
+  '无法连接到对方。请确认两台设备在同一网段，且路由器没有开启 AP 隔离。': 'Could not reach the other device. Make sure both are on the same subnet and AP isolation is off.',
+  '无法连接到 {address}。本机：{ips}。请确认手机与电脑在同一网段，且路由器没有开启 AP 隔离。': 'Could not reach {address}. This device: {ips}. Make sure both are on the same subnet and AP isolation is off.',
+  '手机与电脑不在同一网段、路由器开了 AP 隔离、或手机开着 VPN/代理，都会导致连不上。': 'Different subnets, router AP isolation, or a phone VPN/proxy will all prevent a connection.',
+  '目标 {address} 与本机（{ips}）不在同一网段，直接连接很可能失败。请把两台设备连到同一个路由器。': '{address} and this device ({ips}) are on different subnets, so a direct connection will probably fail. Connect both devices to the same router.',
+  '连接超时。可能被防火墙或路由器隔离拦截。': 'The connection timed out. A firewall or router isolation may be blocking it.',
   '对方没有在接收': 'The other device is not receiving',
   '笔记太大': 'The notes are too large',
   '对方接收失败': 'The other device could not import the notes',
@@ -143,7 +148,12 @@ class _LanTransferPageState extends State<LanTransferPage> {
       if (!mounted) return;
       setState(() => _peers = peers);
       if (peers.isEmpty && !silent) {
-        showToast(context, _t('没有找到设备。确认另一台设备打开了「接收」，或手动填写地址。'));
+        showToast(
+          context,
+          _t('没有找到设备。本机地址：{ips}。请确认手机与电脑在同一网段，且路由器没有开启 AP 隔离。', {
+            'ips': _addresses.isEmpty ? '—' : _addresses.join(' / '),
+          }),
+        );
       }
     } catch (e) {
       if (!mounted) return;
@@ -173,6 +183,10 @@ class _LanTransferPageState extends State<LanTransferPage> {
       showToast(context, _t('请先选择要发送的笔记'));
       return;
     }
+    final warning = _subnetWarning(peer);
+    if (warning != null) {
+      showToast(context, warning, icon: LucideIcons.triangleAlert);
+    }
     final code = await _askCode(peer);
     if (code == null || !mounted) return;
     setState(() => _sending = true);
@@ -193,7 +207,10 @@ class _LanTransferPageState extends State<LanTransferPage> {
       setState(_selected.clear);
     } catch (e) {
       if (!mounted) return;
-      showToast(context, _t('发送失败：{error}', {'error': _errorText(e)}));
+      showToast(
+        context,
+        _t('发送失败：{error}', {'error': _errorText(e, peer: peer)}),
+      );
     } finally {
       if (mounted) setState(() => _sending = false);
     }
@@ -326,7 +343,7 @@ class _LanTransferPageState extends State<LanTransferPage> {
   void _connectManual() {
     final peer = _parseAddress(_address.text);
     if (peer == null) {
-      showToast(context, _t('地址格式应为 IP:端口，例如 192.168.1.5:47821'));
+      showToast(context, _t('地址格式应为 IP:端口，例如 192.168.1.5:47821（端口可省略）'));
       return;
     }
     unawaited(_sendTo(peer));
@@ -335,7 +352,7 @@ class _LanTransferPageState extends State<LanTransferPage> {
   LanPeer? _parseAddress(String raw) {
     var text = raw.trim();
     if (text.isEmpty) return null;
-    var port = 0;
+    var port = lanTransferPort;
     final colon = text.lastIndexOf(':');
     if (colon > 0) {
       port = int.tryParse(text.substring(colon + 1)) ?? 0;
@@ -345,11 +362,35 @@ class _LanTransferPageState extends State<LanTransferPage> {
     return LanPeer(name: text, host: text, port: port);
   }
 
-  String _errorText(Object error) {
+  /// 目标 IP 和本机所有地址都不在同一个 /24 时给一句提醒。
+  /// 仍然允许尝试：有些网络会把两个网段路由到一起。
+  String? _subnetWarning(LanPeer peer) {
+    final ipv4 = RegExp(r'^\d{1,3}(\.\d{1,3}){3}$');
+    if (!ipv4.hasMatch(peer.host) || _addresses.isEmpty) return null;
+    String prefix(String address) => address.split('.').take(3).join('.');
+    final target = prefix(peer.host);
+    final same = _addresses
+        .where(ipv4.hasMatch)
+        .any((address) => prefix(address) == target);
+    if (same) return null;
+    return _t('目标 {address} 与本机（{ips}）不在同一网段，直接连接很可能失败。请把两台设备连到同一个路由器。', {
+      'address': peer.address,
+      'ips': _addresses.join(' / '),
+    });
+  }
+
+  String _errorText(Object error, {LanPeer? peer}) {
     if (error is LanTransferException) {
+      final address = peer?.address;
       return switch (error.kind) {
-        LanTransferError.unreachable => _t('无法连接到对方，请确认两台设备在同一个 Wi-Fi'),
-        LanTransferError.timeout => _t('连接超时'),
+        LanTransferError.unreachable =>
+          address == null
+              ? _t('无法连接到对方。请确认两台设备在同一网段，且路由器没有开启 AP 隔离。')
+              : _t('无法连接到 {address}。本机：{ips}。请确认手机与电脑在同一网段，且路由器没有开启 AP 隔离。', {
+                  'address': address,
+                  'ips': _addresses.isEmpty ? '—' : _addresses.join(' / '),
+                }),
+        LanTransferError.timeout => _t('连接超时。可能被防火墙或路由器隔离拦截。'),
         LanTransferError.refused => _t('对方没有在接收'),
         LanTransferError.badCode => _t('配对码不正确'),
         LanTransferError.tooLarge => _t('笔记太大'),
@@ -620,7 +661,19 @@ class _LanTransferPageState extends State<LanTransferPage> {
             ] else if (!_scanning) ...[
               const SizedBox(height: 10),
               Text(
-                _t('没有找到设备。确认另一台设备打开了「接收」，或手动填写地址。'),
+                _t('没有找到设备。本机地址：{ips}。请确认手机与电脑在同一网段，且路由器没有开启 AP 隔离。', {
+                  'ips': _addresses.isEmpty ? '—' : _addresses.join(' / '),
+                }),
+                style: TextStyle(
+                  fontFamily: 'NotoSansSC',
+                  fontSize: 9.5,
+                  height: 1.6,
+                  color: c.inkMuted,
+                ),
+              ),
+              const SizedBox(height: 6),
+              Text(
+                _t('手机与电脑不在同一网段、路由器开了 AP 隔离、或手机开着 VPN/代理，都会导致连不上。'),
                 style: TextStyle(
                   fontFamily: 'NotoSansSC',
                   fontSize: 9.5,
@@ -650,7 +703,10 @@ class _LanTransferPageState extends State<LanTransferPage> {
                       fontSize: 11.5,
                       color: c.ink,
                     ),
-                    decoration: _inputDecoration(c, _t('例如 192.168.1.5:47821')),
+                    decoration: _inputDecoration(
+                      c,
+                      _t('例如 192.168.1.5:47821（端口可省略）'),
+                    ),
                   ),
                 ),
                 const SizedBox(width: 8),
@@ -792,7 +848,19 @@ class _LanTransferPageState extends State<LanTransferPage> {
                       ),
                   const SizedBox(height: 2),
                   Text(
-                    _t('首次使用时系统可能会询问是否允许访问网络，请选择允许。'),
+                    _t(
+                      '网络自检：在手机浏览器打开上面的地址；如果打不开，说明两台设备之间被路由器隔离或防火墙拦截，不是此记的问题。',
+                    ),
+                    style: TextStyle(
+                      fontFamily: 'NotoSansSC',
+                      fontSize: 9,
+                      height: 1.6,
+                      color: c.inkMuted,
+                    ),
+                  ),
+                  const SizedBox(height: 2),
+                  Text(
+                    _t('首次使用如弹出防火墙提示请允许；部分安全软件（如 360、火绒）也会拦截局域网连接。'),
                     style: TextStyle(
                       fontFamily: 'NotoSansSC',
                       fontSize: 9,

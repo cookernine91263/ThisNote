@@ -1,3 +1,5 @@
+import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
@@ -132,5 +134,43 @@ void main() {
     expect(count, 1);
     expect(service.received, hasLength(1));
     expect(service.received.single.from, 'sender');
+  });
+
+  test('接收端会回应局域网发现请求', () async {
+    final service = LanTransferService(
+      onReceive: (Uint8List bundle, String from) async => 0,
+    );
+    addTearDown(service.stop);
+    await service.start(deviceName: 'discovery-test');
+
+    final socket = await RawDatagramSocket.bind(
+      InternetAddress.loopbackIPv4,
+      0,
+    );
+    addTearDown(socket.close);
+    final reply = Completer<Map<String, dynamic>>();
+    final subscription = socket.listen((event) {
+      if (event != RawSocketEvent.read) return;
+      final datagram = socket.receive();
+      if (datagram == null) return;
+      final decoded = jsonDecode(
+        utf8.decode(datagram.data, allowMalformed: true),
+      );
+      if (decoded is Map && !reply.isCompleted) {
+        reply.complete(decoded.cast<String, dynamic>());
+      }
+    });
+    addTearDown(subscription.cancel);
+
+    socket.send(
+      utf8.encode('THISNOTE-DISCOVER-1'),
+      InternetAddress.loopbackIPv4,
+      lanDiscoveryPort,
+    );
+    final payload = await reply.future.timeout(const Duration(seconds: 3));
+    expect(payload['app'], 'ThisNote-LAN-1');
+    expect(payload['name'], 'discovery-test');
+    expect(payload['port'], service.port);
+    expect(payload['port'], isPositive);
   });
 }
