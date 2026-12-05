@@ -4,7 +4,7 @@ import 'dart:math' as math;
 import 'dart:ui' show PointerDeviceKind;
 
 import 'package:flutter/gestures.dart'
-    show PointerScaleEvent, PointerScrollEvent;
+    show PointerScaleEvent, PointerScrollEvent, kSecondaryButton;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -17,6 +17,7 @@ import 'package:this_note/src/data/repository.dart';
 import 'package:this_note/src/data/templates.dart';
 import 'package:this_note/src/features/board/board_card.dart';
 import 'package:this_note/src/features/board/board_chrome.dart';
+import 'package:this_note/src/features/board/board_minimap.dart';
 import 'package:this_note/src/features/board/board_page.dart';
 import 'package:this_note/src/state/app_state.dart';
 import 'package:this_note/src/state/board_controller.dart';
@@ -89,6 +90,7 @@ void main() {
     expect(controller.addLink(zone.id, 'a', 'a'), isNull);
 
     controller.moveCard(zone.id, 'a', const Offset(120, 40));
+    controller.setTint(zone.id, 'a', 'sage');
     controller.addStroke(
       zone.id,
       BoardStroke(
@@ -105,6 +107,7 @@ void main() {
     final restored = reopened.byId(zone.id)!;
     expect(restored.name, '小说');
     expect(restored.cards['a']!.x, closeTo(120, 0.01));
+    expect(restored.cards['a']!.tint, 'sage');
     expect(restored.links, hasLength(1));
     expect(restored.strokes, hasLength(1));
 
@@ -186,6 +189,32 @@ void main() {
     }
   });
 
+  test('整理排布把卡片按顺序摆回无重叠的网格', () {
+    final controller = BoardController(NoteStore());
+    addTearDown(controller.dispose);
+    final board = controller.createBoard('Arrange');
+    const ids = ['a', 'b', 'c', 'd', 'e'];
+    controller.addNotes(board.id, ids);
+    for (final (index, id) in ids.indexed) {
+      controller.moveCard(
+        board.id,
+        id,
+        Offset(520.0 - index * 37, 900.0 - index * 53),
+      );
+    }
+    controller.arrangeCards(board.id, ids);
+    final rects = [for (final id in ids) board.cards[id]!.rect];
+    // 原点取原来的左上角，5 张排成 3 列。
+    expect(rects.first.topLeft, const Offset(372, 688));
+    expect(rects[1].left - rects.first.left, closeTo(236, 0.01));
+    expect(rects[3].top - rects.first.top, closeTo(164, 0.01));
+    for (var i = 0; i < rects.length; i++) {
+      for (var j = i + 1; j < rects.length; j++) {
+        expect(rects[i].overlaps(rects[j]), isFalse);
+      }
+    }
+  });
+
   testWidgets('新建区之后可以勾选文章加进白板', (tester) async {
     tester.view.physicalSize = const Size(1440, 900);
     tester.view.devicePixelRatio = 1.0;
@@ -248,6 +277,8 @@ void main() {
     expect(find.byType(BoardCardView), findsOneWidget);
     expect(tester.takeException(), isNull);
 
+    // 加入白板会写设置；先等写盘结束，避免测试收尾删目录时撞上异步写入。
+    await tester.runAsync(state.persistSettingsNow);
     state.dispose();
   });
 
@@ -307,7 +338,7 @@ void main() {
     final fixture = await _openBoard(tester);
     final from = fixture.cardCenter(fixture.from);
     final to = fixture.cardCenter(fixture.to);
-    await _tool(tester, '连线：从一张卡片拖到另一张');
+    await _tool(tester, '连线：从一张卡片拖到另一张 (L)');
     final pen = await _dragPen(tester, from, to, kind: PointerDeviceKind.mouse);
     await tester.pump(const Duration(milliseconds: 110));
     expect(_inkPaths(tester, _preview), isNotEmpty);
@@ -329,7 +360,7 @@ void main() {
     expect(writing.length, lessThan(written.length));
     expect(_inkPaths(tester, _preview), isEmpty);
 
-    await _tool(tester, '选择与移动');
+    await _tool(tester, '选择与移动 (V)');
     final midpoint = fixture.canvasToGlobal(written.midpoint);
     await tester.tapAt(midpoint);
     await tester.pump();
@@ -346,7 +377,7 @@ void main() {
     expect(split, hasLength(2));
     expect(split.first.length + split.last.length, lessThan(written.length));
 
-    await _tool(tester, '连线：从一张卡片拖到另一张');
+    await _tool(tester, '连线：从一张卡片拖到另一张 (L)');
     final newPen = await _dragPen(tester, from, to);
     await newPen.up();
     await tester.pump();
@@ -363,7 +394,7 @@ void main() {
 
     fixture.state.boards.addLink(fixture.board.id, fixture.from, fixture.to);
     await tester.pump();
-    await _tool(tester, '橡皮：擦掉笔迹和连线');
+    await _tool(tester, '橡皮：擦掉笔迹和连线 (E)');
     await tester.tapAt(midpoint - const Offset(30, 0));
     await tester.pump();
     expect(fixture.board.links, isEmpty);
@@ -383,7 +414,7 @@ void main() {
     final from = fixture.cardCenter(fixture.from);
     final target = fixture.card(fixture.to);
     final to = tester.getTopLeft(target) - const Offset(8, -65);
-    await _tool(tester, '连线：从一张卡片拖到另一张');
+    await _tool(tester, '连线：从一张卡片拖到另一张 (L)');
     final pen = await _dragPen(tester, from, to);
     final approach = _inkPaths(tester, _preview).first;
     await tester.pump(const Duration(milliseconds: 100));
@@ -477,10 +508,10 @@ void main() {
       AppPalette.light.ink,
     );
     final start = fixture.cardCenter(fixture.from);
-    await tester.dragFrom(start, const Offset(12, 46));
+    await tester.dragFrom(start, const Offset(12, 60));
     await tester.pump();
     expect(
-      (fixture.cardCenter(fixture.from) - (start + const Offset(12, 46)))
+      (fixture.cardCenter(fixture.from) - (start + const Offset(12, 60)))
           .distance,
       lessThan(1),
     );
@@ -492,7 +523,7 @@ void main() {
     await tester.pump();
     expect(tester.widget<BoardCardView>(source).paperTexture, isFalse);
     expect(paperGrain, findsNothing);
-    await _tool(tester, '连线：从一张卡片拖到另一张');
+    await _tool(tester, '连线：从一张卡片拖到另一张 (L)');
     final pen = await _dragPen(
       tester,
       fixture.cardCenter(fixture.from),
@@ -504,7 +535,7 @@ void main() {
     expect(_inkPaths(tester, _preview), isEmpty);
     expect(_inkPaths(tester, _links), isNotEmpty);
 
-    await _tool(tester, '选择与移动');
+    await _tool(tester, '选择与移动 (V)');
     await _tool(tester, '放大');
     final midpoint = fixture.canvasToGlobal(
       _inkPaths(tester, _links).first.midpoint,
@@ -543,6 +574,27 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
+  testWidgets('鼠标点击带轻微手抖仍然展开展区，不会误挪卡片', (tester) async {
+    final fixture = await _openBoard(tester);
+    final card = fixture.card(fixture.from);
+    final center = tester.getCenter(card);
+    final before = fixture.board.cards[fixture.from]!.rect.topLeft;
+    final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+    await mouse.addPointer(location: center);
+    await mouse.down(center);
+    await mouse.moveBy(const Offset(1, 1));
+    await mouse.moveBy(const Offset(1, -1));
+    await mouse.up();
+    await mouse.removePointer();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 550));
+
+    expect(find.byType(BoardShowcase), findsOneWidget);
+    expect(fixture.board.cards[fixture.from]!.rect.topLeft, before);
+    await tester.runAsync(fixture.state.boards.flush);
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('白纸悬停抬起，拖动结束后回到落点', (tester) async {
     final fixture = await _openBoard(tester);
     final card = fixture.card(fixture.from);
@@ -552,7 +604,7 @@ void main() {
     );
     final rest = tester.getCenter(face);
     final outside = rest + const Offset(-150, -100);
-    const delta = Offset(0, 25);
+    const delta = Offset(0, 40);
 
     final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
     await mouse.addPointer(location: outside);
@@ -740,6 +792,168 @@ void main() {
     await tester.pump(const Duration(milliseconds: 220));
     await tester.runAsync(fixture.state.boards.flush);
   });
+  testWidgets('拖动靠近另一张纸会吸附，参考线可见，撤销/重做还原位置', (tester) async {
+    final fixture = await _openBoard(tester);
+    final center = fixture.cardCenter(fixture.from);
+    final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+    await mouse.addPointer(location: center);
+    await mouse.down(center);
+    await mouse.moveBy(const Offset(0, 19));
+    await tester.pump();
+    expect(_guideLines(tester), isNotEmpty, reason: '吸附时画出参考线');
+    await mouse.up();
+    await tester.pump();
+    expect(fixture.board.cards[fixture.from]!.y, closeTo(156, 0.01));
+    expect(fixture.board.cards[fixture.from]!.x, closeTo(38, 0.01));
+
+    await tester.tap(find.byTooltip('撤销'));
+    await tester.pump();
+    expect(fixture.board.cards[fixture.from]!.y, closeTo(135, 0.01));
+    await tester.tap(find.byTooltip('重做'));
+    await tester.pump();
+    expect(fixture.board.cards[fixture.from]!.y, closeTo(156, 0.01));
+    await tester.runAsync(fixture.state.boards.flush);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('橡皮擦掉的笔迹可以撤销', (tester) async {
+    final fixture = await _openBoard(tester);
+    const world = Offset(280, 560);
+    fixture.state.boards.addStroke(
+      fixture.board.id,
+      BoardStroke(
+        id: 's1',
+        color: 0xFF211E19,
+        width: 4,
+        points: const [Offset(280, 560), Offset(300, 560), Offset(320, 560)],
+      ),
+    );
+    await tester.pump();
+    await _tool(tester, '橡皮：擦掉笔迹和连线 (E)');
+    expect(
+      tester.widget<BoardToolbar>(find.byType(BoardToolbar)).tool,
+      BoardTool.erase,
+    );
+    await tester.tapAt(fixture.canvasToGlobal(world));
+    await tester.pump();
+    expect(fixture.board.strokes, isEmpty);
+
+    await tester.tap(find.byTooltip('撤销'));
+    await tester.pump();
+    expect(fixture.board.strokes.map((s) => s.id), ['s1']);
+    await tester.runAsync(fixture.state.boards.flush);
+  });
+
+  testWidgets('右键菜单换纸色，并能撤销', (tester) async {
+    final fixture = await _openBoard(tester);
+    await tester.tapAt(
+      fixture.cardCenter(fixture.from),
+      buttons: kSecondaryButton,
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('换纸色…'), findsOneWidget);
+    await tester.tap(find.text('换纸色…'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('竹青'));
+    await tester.pumpAndSettle();
+    expect(fixture.board.cards[fixture.from]!.tint, 'sage');
+
+    await tester.tap(find.byTooltip('撤销'));
+    await tester.pump();
+    expect(fixture.board.cards[fixture.from]!.tint, 'paper');
+    await tester.runAsync(fixture.state.boards.flush);
+  });
+
+  testWidgets('键盘：Delete 删掉选中连线，撤销找回，V/L/P/E 切换工具', (tester) async {
+    final fixture = await _openBoard(tester);
+    fixture.state.boards.addLink(fixture.board.id, fixture.from, fixture.to);
+    await tester.pump();
+    final midpoint = fixture.canvasToGlobal(
+      _inkPaths(tester, _links).first.midpoint,
+    );
+    await tester.tapAt(midpoint);
+    await tester.pump();
+    await tester.sendKeyEvent(LogicalKeyboardKey.delete);
+    await tester.pump();
+    expect(fixture.board.links, isEmpty);
+
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+    await tester.sendKeyEvent(LogicalKeyboardKey.keyZ);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+    await tester.pump();
+    expect(fixture.board.links, hasLength(1));
+
+    await tester.sendKeyEvent(LogicalKeyboardKey.keyL);
+    await tester.pump();
+    expect(
+      tester.widget<BoardToolbar>(find.byType(BoardToolbar)).tool,
+      BoardTool.link,
+    );
+    await tester.sendKeyEvent(LogicalKeyboardKey.keyP);
+    await tester.pump();
+    expect(
+      tester.widget<BoardToolbar>(find.byType(BoardToolbar)).tool,
+      BoardTool.draw,
+    );
+    await tester.sendKeyEvent(LogicalKeyboardKey.keyV);
+    await tester.pump();
+    expect(
+      tester.widget<BoardToolbar>(find.byType(BoardToolbar)).tool,
+      BoardTool.select,
+    );
+    await tester.runAsync(fixture.state.boards.flush);
+  });
+
+  testWidgets('小地图可开关，拖动它移动视野', (tester) async {
+    final fixture = await _openBoard(tester);
+    // 内容范围很大时小地图默认出现：先关掉，再验证开关。
+    if (find.byType(BoardMinimap).evaluate().isNotEmpty) {
+      await tester.tap(find.byTooltip('小地图'));
+      await tester.pump();
+    }
+    expect(find.byType(BoardMinimap), findsNothing);
+    await tester.tap(find.byTooltip('小地图'));
+    await tester.pump();
+    expect(find.byType(BoardMinimap), findsOneWidget);
+    final before = fixture.board.viewX;
+    await tester.drag(find.byType(BoardMinimap), const Offset(60, 0));
+    await tester.pump();
+    expect(fixture.board.viewX, isNot(before));
+    await tester.runAsync(fixture.state.boards.flush);
+  });
+
+  testWidgets('导出图片会排版并尝试保存', (tester) async {
+    final fixture = await _openBoard(tester);
+    await tester.tap(find.byTooltip('白板菜单'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('导出图片'));
+    await tester.pump();
+    expect(find.text('正在排版白板…'), findsOneWidget);
+    for (var i = 0; i < 30; i++) {
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 40)),
+      );
+      await tester.pump(const Duration(milliseconds: 40));
+    }
+    // 测试环境没有文件选择器插件，失败要被接住并提示，而不是留下进度层。
+    expect(find.text('正在排版白板…'), findsNothing);
+    expect(tester.takeException(), isNull);
+    await tester.runAsync(fixture.state.boards.flush);
+  });
+
+  testWidgets('长按卡片在手机上打开底部菜单', (tester) async {
+    final fixture = await _openBoard(tester, size: const Size(390, 820));
+    final center = fixture.cardCenter(fixture.from);
+    final gesture = await tester.startGesture(center);
+    await tester.pump(const Duration(milliseconds: 600));
+    await gesture.up();
+    await tester.pumpAndSettle();
+    expect(find.text('移到最上层'), findsOneWidget);
+    await tester.tap(find.text('移到最上层'));
+    await tester.pumpAndSettle();
+    expect(fixture.board.cards[fixture.from]!.z, 1);
+    await tester.runAsync(fixture.state.boards.flush);
+  });
 }
 
 Future<TestGesture> _moveCanvas(WidgetTester tester, Offset start) async {
@@ -918,4 +1132,26 @@ List<_InkPath> _inkPaths(WidgetTester tester, String layer) {
       .painter!
       .paint(canvas, tester.getSize(finder));
   return canvas.paths;
+}
+
+class _LineCanvas extends TestRecordingCanvas {
+  final lines = <(Offset, Offset)>[];
+
+  @override
+  void drawLine(Offset p1, Offset p2, Paint paint) {
+    lines.add((p1, p2));
+  }
+}
+
+List<(Offset, Offset)> _guideLines(WidgetTester tester) {
+  final finder = find.descendant(
+    of: find.byKey(const ValueKey('board-guides-layer')),
+    matching: find.byType(CustomPaint),
+  );
+  final paint = tester
+      .widgetList<CustomPaint>(finder)
+      .firstWhere((widget) => widget.painter != null);
+  final canvas = _LineCanvas();
+  paint.painter!.paint(canvas, tester.getSize(finder.first));
+  return canvas.lines;
 }

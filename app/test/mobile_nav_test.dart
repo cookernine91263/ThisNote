@@ -87,7 +87,7 @@ void main() {
       expect(tester.takeException(), isNull, reason: 'tap $label');
     }
 
-    expect(state.view, 'today');
+    expect(state.view, 'all');
     await tapTab('日历');
     expect(state.view, 'calendar');
     await tapTab('统计');
@@ -97,18 +97,18 @@ void main() {
 
     // 切到别处再回「笔记」，应回到上次的列表视图。
     await tapTab('笔记');
-    expect(state.view, 'today');
-
-    // 手机列表里的 scope chip 可以直接进「全部」。
-    await tester.tap(find.text('全部').first);
-    await tester.pump(const Duration(milliseconds: 300));
     expect(state.view, 'all');
+
+    // 手机列表里的 scope chip 可以直接切到「时间」。
+    await tester.tap(find.text('时间').first);
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(state.view, 'time');
     expect(tester.takeException(), isNull);
 
     await tapTab('统计');
     expect(state.view, 'stats');
     await tapTab('笔记');
-    expect(state.view, 'all');
+    expect(state.view, 'time');
 
     // 回收站也是可以到达的（scope chip）。
     await tester.tap(find.text('回收站').first);

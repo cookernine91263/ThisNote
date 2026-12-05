@@ -113,6 +113,9 @@ void main() {
       expect(titles.indexOf('A'), lessThan(titles.indexOf('B')));
     } finally {
       debugDefaultTargetPlatformOverride = null;
+      // 拖拽结束会改动手动排序并触发设置写盘；等它落完再删临时目录，
+      // 否则慢一点的 CI 会报 settings.json rename 失败。
+      await tester.runAsync(state.persistSettingsNow);
       state.dispose();
     }
   });
@@ -152,7 +155,7 @@ void main() {
     await tester.pumpAndSettle();
 
     // AnimatedSwitcher 会在 250ms 里同时挂着旧列表和新列表。
-    state.setView('today');
+    state.setView('time');
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 90));
     expect(tester.takeException(), isNull);

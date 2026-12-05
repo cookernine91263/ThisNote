@@ -147,6 +147,96 @@ void main() {
   });
 
   test(
+    'quoted messages keep the displayed text and the request prompt apart',
+    () async {
+      final temp = Directory.systemTemp.createTempSync('thisnote-ai-quote-');
+      addTearDown(() {
+        try {
+          temp.deleteSync(recursive: true);
+        } catch (_) {}
+      });
+      final store = NoteStore(rootOverride: temp.path);
+      await store.init();
+      final chat = AiChatController(
+        store: store,
+        noteId: 'note-quote',
+        settings: settingsFor(),
+      );
+      addTearDown(chat.dispose);
+      await chat.load();
+
+      await chat.send(
+        prompt: '选中的文字：\n原文\n\n我的问题：\n怎么改？',
+        display: '怎么改？',
+        quote: '原文',
+        quoteStart: 0,
+        quoteEnd: 2,
+      );
+      final user = chat.messages.first;
+      expect(user.text, '怎么改？');
+      expect(user.prompt, contains('原文'));
+      expect(bodies.single['messages'].last['content'], contains('原文'));
+      expect(bodies.single['messages'].last['content'], contains('怎么改？'));
+
+      await chat.send(prompt: '整篇正文', display: '', action: 'continueWriting');
+      expect(chat.messages[2].text, '');
+      expect(chat.messages[2].prompt, '整篇正文');
+
+      final reloaded = AiChatController(
+        store: store,
+        noteId: 'note-quote',
+        settings: settingsFor(),
+      );
+      addTearDown(reloaded.dispose);
+      await reloaded.load();
+      expect(reloaded.messages.first.text, '怎么改？');
+      expect(reloaded.messages.first.prompt, contains('原文'));
+      expect(reloaded.messages[2].text, '');
+      expect(reloaded.messages[2].prompt, '整篇正文');
+    },
+  );
+
+  test(
+    'legacy quoted messages split the protocol text from the bubble text',
+    () {
+      final chat = AiMessage.fromJson({
+        'id': 'old',
+        'role': 'user',
+        'text': '选中的文字：\n原文\n\n我的问题：\n怎么改？',
+        'at': DateTime.now().toIso8601String(),
+        'quote': '原文',
+        'quoteStart': 0,
+        'quoteEnd': 2,
+      });
+      expect(chat.text, '怎么改？');
+      expect(chat.prompt, contains('原文'));
+
+      final action = AiMessage.fromJson({
+        'id': 'old-action',
+        'role': 'user',
+        'text': '原文',
+        'at': DateTime.now().toIso8601String(),
+        'action': 'polish',
+        'quote': '原文',
+        'quoteStart': 0,
+        'quoteEnd': 2,
+      });
+      expect(action.text, '');
+      expect(action.prompt, '原文');
+
+      final whole = AiMessage.fromJson({
+        'id': 'old-whole',
+        'role': 'user',
+        'text': '整篇正文',
+        'at': DateTime.now().toIso8601String(),
+        'action': 'continueWriting',
+      });
+      expect(whole.text, '');
+      expect(whole.prompt, '整篇正文');
+    },
+  );
+
+  test(
     'send shares the in-flight load and clear drains pending writes',
     () async {
       final temp = await Directory.systemTemp.createTemp('thisnote-ai-clear-');

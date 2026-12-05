@@ -7,6 +7,7 @@ import 'package:lucide_icons_flutter/lucide_icons.dart';
 import 'package:provider/provider.dart';
 import 'package:this_note/src/app.dart';
 import 'package:this_note/src/data/repository.dart';
+import 'package:this_note/src/features/note_list.dart';
 import 'package:this_note/src/features/shell.dart';
 import 'package:this_note/src/state/app_state.dart';
 
@@ -86,6 +87,77 @@ void main() {
     await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 300)));
     state.dispose();
   });
+
+  /// 回归：Windows 上专注模式曾把外层从 Material 换成 Focus，
+  /// 整个外壳连同 AnimatedWidth 一起重建，侧栏收起动画直接消失。
+  /// 只要 Element 还是同一个、宽度还在过渡中间，就说明外壳没被重挂载。
+  testWidgets('focus mode animates the side panels instead of remounting them',
+      (tester) async {
+    tester.view.physicalSize = const Size(1400, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+
+    final temp = Directory.systemTemp.createTempSync('thisnote-zen-motion-');
+    addTearDown(() {
+      try {
+        temp.deleteSync(recursive: true);
+      } catch (_) {}
+    });
+
+    late AppState state;
+    await tester.runAsync(() async {
+      state = AppState(store: NoteStore(rootOverride: temp.path));
+      await state.init();
+      await state.openNote('seed-welcome', autofocus: false);
+      await state.updateSettings((s) => s.onboardingDone = true);
+      state.setView('all');
+    });
+
+    await tester.pumpWidget(
+      ChangeNotifierProvider.value(
+        value: state,
+        child: const ThisNoteApp(),
+      ),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 500));
+
+    final list = find.byType(NoteListPanel);
+    expect(list, findsOneWidget);
+    final before = tester.element(list);
+    final clip = find
+        .ancestor(of: find.byType(NoteListPanel), matching: find.byType(ClipRect))
+        .first;
+    final expanded = tester.getSize(clip).width;
+
+    await tester.tap(find.byKey(const Key('rail-focus')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 40));
+
+    // 同一个 Element 还在，说明没有整棵树重建。
+    expect(tester.element(find.byType(NoteListPanel)), same(before));
+    final collapsing = tester.getSize(clip).width;
+    expect(collapsing, greaterThan(0));
+    expect(collapsing, lessThan(expanded));
+
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(tester.getSize(clip).width, 0);
+
+    // 退出专注同样应该滑回来，而不是整块重建后直接出现。
+    await tester.tap(find.byIcon(LucideIcons.minimize2));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 40));
+    expect(tester.element(find.byType(NoteListPanel)), same(before));
+    final expanding = tester.getSize(clip).width;
+    expect(expanding, greaterThan(0));
+    expect(expanding, lessThan(expanded));
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(tester.getSize(clip).width, expanded);
+
+    // 等 settings.json 的异步写入结束，避免临时目录清理时撞上写句柄。
+    await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 300)));
+    state.dispose();
+  }, skip: !Platform.isWindows);
 
   testWidgets('Escape and Ctrl+, both leave focus mode', (tester) async {
     tester.view.physicalSize = const Size(1400, 900);

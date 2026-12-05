@@ -23,7 +23,10 @@ import 'note_fonts.dart';
 /// 完整的说法放进 tooltip。
 const Map<String, String> _en = <String, String>{
   '更多格式': 'More formatting',
+  '插入': 'Insert',
   '字体': 'Font',
+  '粘贴图片': 'Paste image',
+  '手写批注': 'Ink',
   '撤销 · Ctrl Z': 'Undo · Ctrl Z',
   '重做 · Ctrl Y': 'Redo · Ctrl Y',
   '正文': 'Body',
@@ -62,6 +65,7 @@ const Map<String, String> _en = <String, String>{
   '分隔线': 'Divider',
   'AI 助手 · 润色 / 续写 / 起标题': 'AI assistant · polish / continue / title',
   '花字': 'Flower',
+  'AI 助手': 'AI assistant',
   '清除格式': 'Clear formatting',
   '图片': 'Image',
   '剪贴板里没有可粘贴的图片': 'No image in the clipboard to paste',
@@ -170,10 +174,26 @@ class EditorToolbar extends StatelessWidget {
             // 「标题 1」比「正文」宽，72 会在换行字体下溢出几像素。
             width: 84,
             menu: [
-              _MenuItem(_t('正文'), () => applyHeader(null)),
-              _MenuItem(_t('标题 1'), () => applyHeader(1)),
-              _MenuItem(_t('标题 2'), () => applyHeader(2)),
-              _MenuItem(_t('标题 3'), () => applyHeader(3)),
+              _MenuItem(
+                _t('正文'),
+                () => applyHeader(null),
+                selected: header == null,
+              ),
+              _MenuItem(
+                _t('标题 1'),
+                () => applyHeader(1),
+                selected: header == 1,
+              ),
+              _MenuItem(
+                _t('标题 2'),
+                () => applyHeader(2),
+                selected: header == 2,
+              ),
+              _MenuItem(
+                _t('标题 3'),
+                () => applyHeader(3),
+                selected: header == 3,
+              ),
             ],
           ),
           const SizedBox(width: 2),
@@ -237,10 +257,7 @@ class EditorToolbar extends StatelessWidget {
             tooltip: _t('文字颜色'),
             active: has('color'),
             onPressed: () async {
-              final hex = await showNoteColorPicker(
-                context,
-                background: false,
-              );
+              final hex = await showNoteColorPicker(context, background: false);
               if (hex == null) return;
               controller.formatSelection(
                 hex == 'clear'
@@ -254,10 +271,7 @@ class EditorToolbar extends StatelessWidget {
             tooltip: _t('高亮'),
             active: has('background'),
             onPressed: () async {
-              final hex = await showNoteColorPicker(
-                context,
-                background: true,
-              );
+              final hex = await showNoteColorPicker(context, background: true);
               if (hex == null) return;
               controller.formatSelection(
                 hex == 'clear'
@@ -277,10 +291,30 @@ class EditorToolbar extends StatelessWidget {
             active: align != null,
             width: 38,
             menu: [
-              _MenuItem(_t('左对齐'), () => applyAlign('left'), icon: LucideIcons.alignLeft),
-              _MenuItem(_t('居中'), () => applyAlign('center'), icon: LucideIcons.alignCenter),
-              _MenuItem(_t('右对齐'), () => applyAlign('right'), icon: LucideIcons.alignRight),
-              _MenuItem(_t('两端对齐'), () => applyAlign('justify'), icon: LucideIcons.alignJustify),
+              _MenuItem(
+                _t('左对齐'),
+                () => applyAlign('left'),
+                icon: LucideIcons.alignLeft,
+                selected: (align ?? 'left') == 'left',
+              ),
+              _MenuItem(
+                _t('居中'),
+                () => applyAlign('center'),
+                icon: LucideIcons.alignCenter,
+                selected: align == 'center',
+              ),
+              _MenuItem(
+                _t('右对齐'),
+                () => applyAlign('right'),
+                icon: LucideIcons.alignRight,
+                selected: align == 'right',
+              ),
+              _MenuItem(
+                _t('两端对齐'),
+                () => applyAlign('justify'),
+                icon: LucideIcons.alignJustify,
+                selected: align == 'justify',
+              ),
             ],
           ),
           _MenuChip(
@@ -293,9 +327,24 @@ class EditorToolbar extends StatelessWidget {
             active: list != null,
             width: 38,
             menu: [
-              _MenuItem(_t('无序列表'), () => applyList('bullet'), icon: LucideIcons.list),
-              _MenuItem(_t('有序列表'), () => applyList('ordered'), icon: LucideIcons.listOrdered),
-              _MenuItem(_t('待办清单'), () => applyList('unchecked'), icon: LucideIcons.listChecks),
+              _MenuItem(
+                _t('无序列表'),
+                () => applyList('bullet'),
+                icon: LucideIcons.list,
+                selected: list == 'bullet',
+              ),
+              _MenuItem(
+                _t('有序列表'),
+                () => applyList('ordered'),
+                icon: LucideIcons.listOrdered,
+                selected: list == 'ordered',
+              ),
+              _MenuItem(
+                _t('待办清单'),
+                () => applyList('unchecked'),
+                icon: LucideIcons.listChecks,
+                selected: list == 'checked' || list == 'unchecked',
+              ),
             ],
           ),
           _ToolButton(
@@ -345,17 +394,20 @@ class EditorToolbar extends StatelessWidget {
           _ToolButton(
             icon: LucideIcons.image,
             tooltip: _t('插入图片'),
+            menuLabel: _t('图片'),
             onPressed: () => _insertImage(context),
           ),
           _ToolButton(
             icon: LucideIcons.penTool,
             tooltip: _t('手写批注 · 直接在文章上画'),
+            menuLabel: _t('手写批注'),
             active: session.inkMode,
             onPressed: () => session.toggleInkMode(),
           ),
           _ToolButton(
             icon: LucideIcons.clipboardPaste,
             tooltip: _t('粘贴图片（来自剪贴板）'),
+            menuLabel: _t('粘贴图片'),
             onPressed: () => _pasteImage(context),
           ),
           _ToolButton(
@@ -364,14 +416,14 @@ class EditorToolbar extends StatelessWidget {
             onPressed: session.insertDivider,
           ),
           const _Sep(),
-          _ToolButton(
-            icon: LucideIcons.sparkles,
-            tooltip: _t('AI 助手 · 润色 / 续写 / 起标题'),
+          _AiButton(
             active: session.aiOpen,
             onPressed: () =>
                 openAiChat(context, session, floating: floatingPanels),
           ),
-          _HuaziButton(
+          _ToolButton(
+            icon: LucideIcons.sparkles,
+            tooltip: _t('花字'),
             active: huazi,
             onPressed: () => showHuaziGallery(context, session),
           ),
@@ -381,6 +433,80 @@ class EditorToolbar extends StatelessWidget {
             onPressed: session.clearFormatting,
           ),
         ];
+
+        // 桌面栏只留高频操作：插入类收进「插入」，低频格式收进右端「更多」。
+        // 菜单直接复用上面同一个 _ToolButton，所以行为和移动端溢出面板一致。
+        final toolsByIcon = <IconData, _ToolButton>{
+          for (final tool in children.whereType<_ToolButton>()) tool.icon: tool,
+        };
+        _MenuItem itemOf(IconData icon) {
+          final tool = toolsByIcon[icon]!;
+          return _MenuItem(
+            tool.label,
+            tool.onPressed ?? () {},
+            icon: tool.icon,
+            selected: tool.active,
+          );
+        }
+
+        final insertMenu = _MenuChip(
+          tooltip: _t('插入'),
+          label: _t('插入'),
+          active: false,
+          width: 48,
+          menu: [
+            itemOf(LucideIcons.code),
+            itemOf(LucideIcons.table),
+            itemOf(LucideIcons.link),
+            itemOf(LucideIcons.image),
+            itemOf(LucideIcons.penTool),
+            itemOf(LucideIcons.clipboardPaste),
+            itemOf(LucideIcons.separatorHorizontal),
+          ],
+        );
+        final moreMenu = _MenuChip(
+          tooltip: _t('更多格式'),
+          icon: LucideIcons.ellipsis,
+          active: false,
+          width: 34,
+          menu: [
+            itemOf(LucideIcons.strikethrough),
+            itemOf(LucideIcons.type),
+            itemOf(LucideIcons.textQuote),
+            _MenuItem(
+              _t('花字'),
+              () => showHuaziGallery(context, session),
+              icon: LucideIcons.sparkles,
+              selected: huazi,
+            ),
+            itemOf(LucideIcons.removeFormatting),
+          ],
+        );
+        final inInsert = <IconData>{
+          LucideIcons.code,
+          LucideIcons.table,
+          LucideIcons.link,
+          LucideIcons.image,
+          LucideIcons.penTool,
+          LucideIcons.clipboardPaste,
+          LucideIcons.separatorHorizontal,
+        };
+        final inMore = <IconData>{
+          LucideIcons.strikethrough,
+          LucideIcons.type,
+          LucideIcons.textQuote,
+          LucideIcons.sparkles,
+          LucideIcons.removeFormatting,
+        };
+        final mainTools = <Widget>[
+          for (final child in children)
+            if (!(child is _ToolButton &&
+                (inInsert.contains(child.icon) || inMore.contains(child.icon))))
+              child,
+        ];
+        // 「插入」排在 AI 之前，保持原来「先排版、再插入、最后助手」的分组。
+        final aiAt = mainTools.indexWhere((widget) => widget is _AiButton);
+        mainTools.insert(aiAt < 0 ? mainTools.length : aiAt, insertMenu);
 
         if (mobile) return _mobileToolbar(context, children);
         final bar = Container(
@@ -398,15 +524,25 @@ class EditorToolbar extends StatelessWidget {
             ],
           ),
           clipBehavior: Clip.antiAlias,
-          child: ScrollConfiguration(
-            behavior: ScrollConfiguration.of(context).copyWith(
-              scrollbars: false,
-            ),
-            child: SingleChildScrollView(
-              scrollDirection: Axis.horizontal,
-              padding: const EdgeInsets.symmetric(horizontal: 14),
-              child: Row(children: children),
-            ),
+          child: Row(
+            children: [
+              Expanded(
+                child: ScrollConfiguration(
+                  behavior: ScrollConfiguration.of(context)
+                      .copyWith(scrollbars: false),
+                  child: SingleChildScrollView(
+                    scrollDirection: Axis.horizontal,
+                    padding: const EdgeInsets.only(left: 14, right: 4),
+                    child: Row(children: mainTools),
+                  ),
+                ),
+              ),
+              // 「更多」钉在右端，和移动端底部栏的 ⋯ 位置保持一致。
+              Padding(
+                padding: const EdgeInsets.only(right: 6),
+                child: moreMenu,
+              ),
+            ],
           ),
         );
         // 桌面上把工具栏收成一张圆角的小卡片，别再横着切满一条。
@@ -471,20 +607,23 @@ class EditorToolbar extends StatelessWidget {
                     children: [
                       for (final tool in tools)
                         switch (tool) {
-                          _ToolButton() when !primary.contains(tool.icon) => ListTile(
-                            leading: Icon(tool.icon),
-                            title: Text(tool.tooltip.split(' · ').first),
-                            selected: tool.active,
-                            enabled: tool.onPressed != null,
-                            onTap: () => select(tool.onPressed),
-                          ),
+                          _ToolButton() when !primary.contains(tool.icon) =>
+                            ListTile(
+                              leading: Icon(tool.icon),
+                              title: Text(tool.tooltip.split(' · ').first),
+                              selected: tool.active,
+                              enabled: tool.onPressed != null,
+                              onTap: () => select(tool.onPressed),
+                            ),
                           _MenuChip() => ExpansionTile(
                             title: Text(tool.tooltip),
                             initiallyExpanded: tool.label != null,
                             children: [
                               for (final item in tool.menu)
                                 ListTile(
-                                  leading: item.icon == null ? null : Icon(item.icon),
+                                  leading: item.icon == null
+                                      ? null
+                                      : Icon(item.icon),
                                   title: Text(item.label),
                                   onTap: () => select(item.onTap),
                                 ),
@@ -496,9 +635,10 @@ class EditorToolbar extends StatelessWidget {
                             trailing: Text(tool.label),
                             onTap: () => select(tool.onTap),
                           ),
-                          _HuaziButton() => ListTile(
+                          _AiButton() => ListTile(
                             leading: const Icon(LucideIcons.sparkles),
-                            title: Text(_t('花字')),
+                            title: Text(_t('AI 助手')),
+                            selected: tool.active,
                             onTap: () => select(tool.onPressed),
                           ),
                           _ => const SizedBox.shrink(),
@@ -529,10 +669,7 @@ class EditorToolbar extends StatelessWidget {
     if (!context.mounted) return;
     final ext = p.extension(file.name).replaceAll('.', '');
     final state = context.read<AppState>();
-    final rel = await state.store.saveAsset(
-      bytes,
-      ext.isEmpty ? 'png' : ext,
-    );
+    final rel = await state.store.saveAsset(bytes, ext.isEmpty ? 'png' : ext);
     session.insertImage(rel);
     session.editorFocus.requestFocus();
   }
@@ -548,10 +685,14 @@ class EditorToolbar extends StatelessWidget {
   }
 
   Future<String?> _linkDialog(
-      BuildContext context, QuillController controller) async {
+    BuildContext context,
+    QuillController controller,
+  ) async {
     final c = AppPalette.of(context);
-    final existing =
-        controller.getSelectionStyle().attributes[Attribute.link.key]?.value;
+    final existing = controller
+        .getSelectionStyle()
+        .attributes[Attribute.link.key]
+        ?.value;
     final text = TextEditingController(text: existing?.toString() ?? '');
     final result = await showDialog<String>(
       context: context,
@@ -571,7 +712,11 @@ class EditorToolbar extends StatelessWidget {
           child: TextField(
             controller: text,
             autofocus: true,
-            style: TextStyle(fontFamily: 'NotoSansSC', fontSize: 13, color: c.ink),
+            style: TextStyle(
+              fontFamily: 'NotoSansSC',
+              fontSize: 13,
+              color: c.ink,
+            ),
             decoration: InputDecoration(
               hintText: 'https://',
               hintStyle: TextStyle(
@@ -616,7 +761,6 @@ class EditorToolbar extends StatelessWidget {
     text.dispose();
     return result;
   }
-
 }
 
 class _ToolButton extends StatelessWidget {
@@ -625,12 +769,18 @@ class _ToolButton extends StatelessWidget {
     required this.tooltip,
     this.active = false,
     this.onPressed,
+    this.menuLabel,
   });
 
   final IconData icon;
   final String tooltip;
   final bool active;
   final VoidCallback? onPressed;
+
+  /// 收进菜单后用的短标签；默认取 tooltip 里「·」之前的部分。
+  final String? menuLabel;
+
+  String get label => menuLabel ?? tooltip.split(' · ').first;
 
   @override
   Widget build(BuildContext context) {
@@ -648,53 +798,63 @@ class _ToolButton extends StatelessWidget {
   }
 }
 
-class _HuaziButton extends StatelessWidget {
-  const _HuaziButton({required this.active, required this.onPressed});
+class _AiButton extends StatelessWidget {
+  const _AiButton({required this.active, required this.onPressed});
   final bool active;
   final VoidCallback onPressed;
 
   @override
   Widget build(BuildContext context) {
     final c = AppPalette.of(context);
+    final fg = active ? c.onAccent : c.accent;
+    const tooltip = 'AI 助手 · 润色 / 续写 / 起标题';
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: 3),
       child: HoverBuilder(
         builder: (context, hovered, t) {
-          return GestureDetector(
-            onTap: onPressed,
-            child: AnimatedContainer(
-              duration: Motion.fast,
-              height: 30,
-              padding: const EdgeInsets.symmetric(horizontal: 10),
-              decoration: BoxDecoration(
-                color: active
-                    ? c.accent
-                    : hovered
+          return Tooltip(
+            message: _t(tooltip),
+            excludeFromSemantics: true,
+            child: Semantics(
+              button: true,
+              selected: active,
+              label: _t(tooltip),
+              child: GestureDetector(
+                onTap: onPressed,
+                child: AnimatedContainer(
+                  duration: Motion.fast,
+                  height: 30,
+                  padding: const EdgeInsets.symmetric(horizontal: 10),
+                  decoration: BoxDecoration(
+                    color: active
+                        ? c.accent
+                        : hovered
                         ? c.accentSoft
                         : c.accentSoft.withValues(alpha: 0.55),
-                borderRadius: BorderRadius.circular(8),
-                border: Border.all(
-                  color: active ? c.accent : c.accent.withValues(alpha: 0.22),
-                ),
-              ),
-              child: Row(
-                children: [
-                  Icon(
-                    LucideIcons.sparkles,
-                    size: 14,
-                    color: active ? c.onAccent : c.accent,
-                  ),
-                  const SizedBox(width: 5),
-                  Text(
-                    _t('花字'),
-                    style: TextStyle(
-                      fontFamily: 'WenKai',
-                      fontSize: 13,
-                      letterSpacing: 1,
-                      color: active ? c.onAccent : c.accent,
+                    borderRadius: BorderRadius.circular(8),
+                    border: Border.all(
+                      color: active
+                          ? c.accent
+                          : c.accent.withValues(alpha: 0.22),
                     ),
                   ),
-                ],
+                  child: Row(
+                    children: [
+                      Icon(LucideIcons.sparkles, size: 14, color: fg),
+                      const SizedBox(width: 5),
+                      Text(
+                        'AI',
+                        style: TextStyle(
+                          fontFamily: 'NotoSansSC',
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.w600,
+                          letterSpacing: 0.5,
+                          color: fg,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
               ),
             ),
           );
@@ -733,8 +893,8 @@ class _FontChip extends StatelessWidget {
                 color: active
                     ? c.accentSoft
                     : hovered
-                        ? c.paper
-                        : Colors.transparent,
+                    ? c.paper
+                    : Colors.transparent,
                 borderRadius: BorderRadius.circular(8),
               ),
               child: Row(
@@ -798,7 +958,11 @@ class _MenuChip extends StatelessWidget {
             child: Row(
               children: [
                 if (item.icon != null) ...[
-                  Icon(item.icon, size: 14, color: c.inkMuted),
+                  Icon(
+                    item.icon,
+                    size: 14,
+                    color: item.selected ? c.accent : c.inkMuted,
+                  ),
                   const SizedBox(width: 9),
                 ],
                 Text(
@@ -806,9 +970,13 @@ class _MenuChip extends StatelessWidget {
                   style: TextStyle(
                     fontFamily: 'NotoSansSC',
                     fontSize: 12,
-                    color: c.ink,
+                    color: item.selected ? c.accent : c.ink,
                   ),
                 ),
+                if (item.selected) ...[
+                  const SizedBox(width: 12),
+                  Icon(LucideIcons.check, size: 13, color: c.accent),
+                ],
               ],
             ),
           ),
@@ -850,10 +1018,11 @@ class _MenuChip extends StatelessWidget {
 }
 
 class _MenuItem {
-  const _MenuItem(this.label, this.onTap, {this.icon});
+  const _MenuItem(this.label, this.onTap, {this.icon, this.selected = false});
   final String label;
   final VoidCallback onTap;
   final IconData? icon;
+  final bool selected;
 }
 
 class _Sep extends StatelessWidget {

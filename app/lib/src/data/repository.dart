@@ -13,6 +13,8 @@ import '../data/board_models.dart';
 import '../data/models.dart';
 import '../data/templates.dart';
 
+typedef _SavedLibrary = ({String contents, DateTime modified, int size});
+
 class NoteStore {
   NoteStore({this.rootOverride});
   final String? rootOverride;
@@ -28,6 +30,7 @@ class NoteStore {
   late Directory journalDir;
 
   bool _initialized = false;
+  _SavedLibrary? _savedLibrary;
 
   String get dataPath => root.path;
 
@@ -89,19 +92,19 @@ class NoteStore {
     indexDir = Directory(p.join(root.path, 'index'));
     indexTextDir = Directory(p.join(indexDir.path, 'text'));
     journalDir = Directory(p.join(root.path, 'journal'));
-    for (final d in [
-      root,
-      notesDir,
-      historyDir,
-      assetsDir,
-      fontsDir,
-      conversationsDir,
-      indexDir,
-      indexTextDir,
-      journalDir,
-    ]) {
-      if (!await d.exists()) await d.create(recursive: true);
-    }
+    await root.create(recursive: true);
+    await Future.wait([
+      for (final dir in [
+        notesDir,
+        historyDir,
+        assetsDir,
+        fontsDir,
+        conversationsDir,
+        indexTextDir,
+        journalDir,
+      ])
+        dir.create(recursive: true),
+    ]);
     _initialized = true;
   }
 
@@ -115,12 +118,11 @@ class NoteStore {
   File _noteFile(String id) => File(p.join(notesDir.path, '$id.json'));
 
   Future<List<NoteMeta>> loadLibrary() async {
-    final metas = await _readWithBackup(
-      _libraryFile,
-      (raw) => _decodeList(raw, NoteMeta.fromJson),
-    );
-    if (metas == null || metas.isEmpty) return rebuildLibrary();
-    return _sorted(metas);
+    final path = _libraryFile.path;
+    final (metas, saved) = await Isolate.run(() => _loadLibraryAt(path));
+    _savedLibrary = saved;
+    if (metas.isEmpty) return rebuildLibrary();
+    return metas;
   }
 
   Future<List<NoteMeta>> rebuildLibrary() async {
@@ -136,21 +138,12 @@ class NoteStore {
       }
     }
     if (metas.isNotEmpty) await persistLibrary(metas);
-    return _sorted(metas);
+    return _sortLibrary(metas);
   }
 
-  List<NoteMeta> _sorted(List<NoteMeta> metas) {
-    metas.sort((a, b) {
-      if (a.pinned != b.pinned) return a.pinned ? -1 : 1;
-      return b.updatedAt.compareTo(a.updatedAt);
-    });
-    return metas;
-  }
-
-  Future<void> persistLibrary(List<NoteMeta> metas) async {
+  Future<void> persistLibrary(List<NoteMeta> metas) {
     // 索引只写摘要；全文在 notes/ 与 index/text/ 里，不再重复塞进 library。
-    final raw = jsonEncode(metas.map((e) => e.toIndexJson()).toList());
-    await _writeAtomic(_libraryFile, raw);
+    return _writeAtomic(_libraryFile, _encodeLibrary(metas), library: true);
   }
 
   File _indexTextFile(String id) => File(p.join(indexTextDir.path, '$id.txt'));
@@ -464,6 +457,7 @@ class NoteStore {
       await _cleanStaging(Directory(staged.path));
       rethrow;
     }
+    _savedLibrary = null;
     await Isolate.run(() => _commitBackupAt(path, staged.path));
     return staged.count;
   }
@@ -473,12 +467,33 @@ class NoteStore {
   static final Map<String, Future<void>> _writeChains =
       <String, Future<void>>{};
 
-  Future<void> _writeAtomic(File file, String content) {
+  Future<void> _writeAtomic(File file, String content, {bool library = false}) {
     final key = file.path;
     final previous = _writeChains[key] ?? Future<void>.value();
-    final next = previous
-        .catchError((Object _) {})
-        .then((_) => _writeNow(file, content));
+    final next = previous.catchError((Object _) {}).then((_) async {
+      if (library) {
+        final saved = _savedLibrary;
+        _savedLibrary = null;
+        if (saved != null && saved.contents == content) {
+          final current = await file.stat();
+          if (current.type == FileSystemEntityType.file &&
+              current.modified == saved.modified &&
+              current.size == saved.size) {
+            _savedLibrary = saved;
+            return;
+          }
+        }
+      }
+      await _writeNow(file, content);
+      if (library) {
+        final stat = await file.stat();
+        _savedLibrary = (
+          contents: content,
+          modified: stat.modified,
+          size: stat.size,
+        );
+      }
+    });
     _writeChains[key] = next;
     return next.whenComplete(() {
       if (identical(_writeChains[key], next)) _writeChains.remove(key);
@@ -524,11 +539,17 @@ class NoteStore {
 }
 
 /// 旧版写入失败时，文件可能仍是可读的 UTF-8，但正文已经截断。
-Future<T?> _readWithBackup<T>(File file, T Function(String) decode) async {
+Future<T?> _readWithBackup<T>(
+  File file,
+  T Function(String) decode, {
+  void Function()? onPrimaryRead,
+}) async {
   for (final candidate in [file, File('${file.path}.bak')]) {
     try {
       if (!await candidate.exists()) continue;
-      return decode(await candidate.readAsString());
+      final value = decode(await candidate.readAsString());
+      if (identical(candidate, file)) onPrimaryRead?.call();
+      return value;
     } catch (_) {
       // 读取或解析失败时尝试上一个版本。
     }
@@ -550,19 +571,64 @@ List<Board> _decodeBoards(String raw) => _decodeList(
   Board.fromJson,
 ).where((board) => board.id.isNotEmpty).toList();
 
+String _encodeLibrary(List<NoteMeta> metas) =>
+    jsonEncode(metas.map((meta) => meta.toIndexJson()).toList());
+
+List<NoteMeta> _sortLibrary(List<NoteMeta> metas) {
+  metas.sort((a, b) {
+    if (a.pinned != b.pinned) return a.pinned ? -1 : 1;
+    return b.updatedAt.compareTo(a.updatedAt);
+  });
+  return metas;
+}
+
+Future<(List<NoteMeta>, _SavedLibrary?)> _loadLibraryAt(String path) async {
+  final file = File(path);
+  final stat = await file.stat();
+  var primary = false;
+  final metas = await _readWithBackup(
+    file,
+    (raw) => _decodeList(raw, NoteMeta.fromJson),
+    onPrimaryRead: () => primary = true,
+  );
+  if (metas == null || metas.isEmpty) return (<NoteMeta>[], null);
+  _sortLibrary(metas);
+  // 从备份读取或尚未迁移时，下一次保存仍需写出主文件。
+  final saved =
+      primary &&
+          stat.type == FileSystemEntityType.file &&
+          metas.every((meta) => meta.text.isEmpty)
+      ? (
+          contents: _encodeLibrary(metas),
+          modified: stat.modified,
+          size: stat.size,
+        )
+      : null;
+  return (metas, saved);
+}
+
 Future<Map<String, String>> _loadIndexAt(String dirPath) async {
   final result = <String, String>{};
   final dir = Directory(dirPath);
   if (!await dir.exists()) return result;
-  await for (final entity in dir.list()) {
-    if (entity is! File || !entity.path.endsWith('.txt')) continue;
+  Future<void> read(File file) async {
     try {
-      result[p.basenameWithoutExtension(entity.path)] = await entity
-          .readAsString();
+      result[p.basenameWithoutExtension(file.path)] = await file.readAsString();
     } catch (_) {
       // 单个索引损坏时退回全文重建。
     }
   }
+
+  final pending = <Future<void>>[];
+  await for (final entity in dir.list()) {
+    if (entity is! File || !entity.path.endsWith('.txt')) continue;
+    pending.add(read(entity));
+    if (pending.length == 8) {
+      await Future.wait(pending);
+      pending.clear();
+    }
+  }
+  await Future.wait(pending);
   return result;
 }
 

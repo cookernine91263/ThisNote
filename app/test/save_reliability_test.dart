@@ -15,6 +15,10 @@ class _ControlledStore extends NoteStore {
   String? delayedId;
   final entered = Completer<void>();
   final release = Completer<void>();
+  final settingsStarted = Completer<void>();
+  final releaseSettings = Completer<void>();
+  bool blockSettings = false;
+  int libraryFlushes = 0;
 
   String? blockedReadId;
   Completer<void> readStarted = Completer<void>();
@@ -39,6 +43,25 @@ class _ControlledStore extends NoteStore {
       await release.future;
     }
     await super.saveNote(note);
+  }
+
+  @override
+  Future<void> persistLibrary(List<NoteMeta> metas) {
+    libraryFlushes++;
+    return super.persistLibrary(metas);
+  }
+
+  @override
+  Future<void> saveSettings(
+    AppSettings settings, {
+    bool includeSecrets = true,
+  }) async {
+    if (blockSettings) {
+      blockSettings = false;
+      settingsStarted.complete();
+      await releaseSettings.future;
+    }
+    await super.saveSettings(settings, includeSecrets: includeSecrets);
   }
 }
 
@@ -160,6 +183,68 @@ void main() {
     expect(await closing, isTrue);
     expect((await store.loadNote(note.id))!.text, 'two one');
   });
+
+  test(
+    'close shares an in-flight background save and flushes the library once',
+    () async {
+      final note = await state.createNote(title: 'Draft');
+      insert(state.session!, 'last edit');
+      final previousFlushes = store.libraryFlushes;
+      store.delayedId = note.id;
+      final background = state.saveOnDeactivate();
+      await store.entered.future;
+      final closing = state.closeApp();
+      store.release.complete();
+
+      expect(await closing, isTrue);
+      await background;
+      expect(store.libraryFlushes - previousFlushes, 1);
+      expect((await store.loadNote(note.id))!.text, 'last edit');
+    },
+  );
+
+  test('close catches editor and board changes during settings I/O', () async {
+    final note = await state.createNote(title: 'Draft');
+    final editor = state.session!;
+    store.blockSettings = true;
+    final closing = state.closeApp();
+    await store.settingsStarted.future;
+    insert(editor, 'last edit');
+    editor.controller.formatText(0, 4, Attribute.bold);
+    final board = state.boards.createBoard('Last-minute board');
+    store.releaseSettings.complete();
+
+    expect(await closing, isTrue);
+    final saved = (await store.loadNote(note.id))!;
+    expect(saved.text, 'last edit');
+    expect(saved.delta.first['attributes']['bold'], isTrue);
+    final boards = await store.loadBoards();
+    expect(boards.map((item) => item.id), contains(board.id));
+  });
+
+  test(
+    'unchanged library keeps its backup and a fallback read repairs it',
+    () async {
+      final backup = File('${temp.path}/library.json.bak');
+      final library = File('${temp.path}/library.json');
+      final original = await library.readAsString();
+      await backup.writeAsString(original);
+      final reloaded = NoteStore(rootOverride: temp.path);
+      await reloaded.init();
+      final notes = await reloaded.loadLibrary();
+      final marker = DateTime.utc(2000);
+      await backup.setLastModified(marker);
+
+      await reloaded.persistLibrary(notes);
+      expect((await backup.lastModified()).toUtc(), marker);
+
+      await library.writeAsString('{');
+      final recovered = await reloaded.loadLibrary();
+      expect(recovered.map((meta) => meta.id), notes.map((meta) => meta.id));
+      await reloaded.persistLibrary(recovered);
+      expect(await library.readAsString(), startsWith('[{'));
+    },
+  );
 
   test(
     'secondary drafts save, restore rich text, and cannot reappear after purge',

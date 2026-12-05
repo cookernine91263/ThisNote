@@ -42,7 +42,6 @@ class I18n {
     '新建': 'New',
     '搜索': 'Search',
     '设置': 'Settings',
-    '今日': 'Today',
     '全部': 'All',
     '日历': 'Calendar',
     '标签': 'Tags',

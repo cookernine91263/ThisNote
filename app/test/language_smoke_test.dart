@@ -39,7 +39,6 @@ void main() {
     await tester.pump(const Duration(milliseconds: 500));
 
     for (final view in const [
-      'today',
       'all',
       'tags',
       'calendar',

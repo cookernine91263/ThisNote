@@ -23,6 +23,7 @@ class BoardController extends ChangeNotifier {
   bool _disposed = false;
   bool _dirty = false;
   Future<bool>? _saving;
+  bool get hasPendingWrites => _dirty || _saving != null;
 
   /// 「全部」白板永远存在，只是用户从没动过它时里面什么都没有。
   Board get allBoard => boards.firstWhere(
@@ -156,6 +157,130 @@ class BoardController extends ChangeNotifier {
     _touch();
   }
 
+  void sendToBack(String boardId, String noteId) {
+    final board = byId(boardId);
+    final card = board?.cards[noteId];
+    if (board == null || card == null) return;
+    var bottom = 0;
+    for (final c in board.cards.values) {
+      bottom = math.min(bottom, c.z);
+    }
+    if (card.z == bottom && bottom != 0) return;
+    card.z = bottom - 1;
+    _touch();
+  }
+
+  void setCardZ(String boardId, String noteId, int z) {
+    final board = byId(boardId);
+    final card = board?.cards[noteId];
+    if (board == null || card == null || card.z == z) return;
+    card.z = z;
+    _touch();
+  }
+
+  void setTint(String boardId, String noteId, String tint) {
+    final board = byId(boardId);
+    final card = board?.cards[noteId];
+    if (board == null || card == null || card.tint == tint) return;
+    card.tint = tint;
+    board.updatedAt = DateTime.now();
+    _touch();
+  }
+
+  /// 撤销 / 重做用：把卡片按原样放回去，保留位置、叠放与纸色。
+  void restoreCard(String boardId, BoardCard card) {
+    final board = byId(boardId);
+    if (board == null) return;
+    final existing = board.cards[card.noteId];
+    if (existing != null) {
+      existing
+        ..x = card.x
+        ..y = card.y
+        ..z = card.z
+        ..rotation = card.rotation
+        ..tint = card.tint;
+    } else {
+      board.cards[card.noteId] = BoardCard(
+        noteId: card.noteId,
+        x: card.x,
+        y: card.y,
+        z: card.z,
+        rotation: card.rotation,
+        tint: card.tint,
+      );
+    }
+    board.updatedAt = DateTime.now();
+    _touch();
+  }
+
+  void restoreLink(String boardId, BoardLink link) {
+    final board = byId(boardId);
+    if (board == null) return;
+    if (!board.cards.containsKey(link.fromId) ||
+        !board.cards.containsKey(link.toId)) {
+      return;
+    }
+    if (board.links.any((l) => l.id == link.id)) return;
+    if (hasLink(boardId, link.fromId, link.toId)) return;
+    board.links.add(
+      BoardLink(id: link.id, fromId: link.fromId, toId: link.toId),
+    );
+    board.updatedAt = DateTime.now();
+    _touch();
+  }
+
+  void restoreStroke(String boardId, BoardStroke stroke) {
+    final board = byId(boardId);
+    if (board == null) return;
+    if (board.strokes.any((s) => s.id == stroke.id)) return;
+    board.strokes.add(stroke);
+    board.updatedAt = DateTime.now();
+    _touch();
+  }
+
+  /// 一次挪多张卡片（整理排布、批量撤销），只触发一次重建。
+  void moveCards(String boardId, Map<String, Offset> positions) {
+    final board = byId(boardId);
+    if (board == null) return;
+    var changed = false;
+    for (final entry in positions.entries) {
+      final card = board.cards[entry.key];
+      if (card == null) continue;
+      if (card.x == entry.value.dx && card.y == entry.value.dy) continue;
+      card.x = entry.value.dx;
+      card.y = entry.value.dy;
+      changed = true;
+    }
+    if (!changed) return;
+    board.updatedAt = DateTime.now();
+    _touch();
+  }
+
+  /// 按阅读顺序把卡片摆回整齐的网格，原点取这批卡片原来的左上角。
+  void arrangeCards(String boardId, List<String> orderedIds) {
+    final board = byId(boardId);
+    if (board == null) return;
+    final ids = orderedIds
+        .where((id) => board.cards.containsKey(id))
+        .toList(growable: false);
+    if (ids.isEmpty) return;
+    final origin = contentBounds(boardId, ids)?.topLeft ?? Offset.zero;
+    final columns = math.sqrt(ids.length).ceil().clamp(1, 4);
+    var changed = false;
+    for (final (index, id) in ids.indexed) {
+      final card = board.cards[id]!;
+      final x = origin.dx + (index % columns) * _stepX;
+      final y = origin.dy + (index ~/ columns) * _stepY;
+      if (card.x == x && card.y == y) continue;
+      card.x = x;
+      card.y = y;
+      changed = true;
+    }
+    if (!changed) return;
+    board.updatedAt = DateTime.now();
+    _touch();
+  }
+
   /// 清掉已经不存在的笔记留下的位置与连线。
   void pruneMissing(Set<String> existing) {
     var changed = false;
@@ -265,6 +390,8 @@ class BoardController extends ChangeNotifier {
   // ---------------------------------------------------------------------------
 
   static const double _gap = 28;
+  static const double _stepX = kBoardCardWidth + _gap;
+  static const double _stepY = kBoardCardHeight + _gap;
 
   /// 按阅读顺序找第一个没被占用的格子。已有的卡片不会被动。
   Offset autoPlace(Board board) => _BoardGrid(board).next();

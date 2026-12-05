@@ -2,9 +2,12 @@ import 'dart:async';
 
 import 'package:flutter/foundation.dart';
 
+import '../core/i18n.dart';
 import '../data/models.dart';
 import '../data/repository.dart';
 import '../services/ai_service.dart';
+
+const _en = <String, String>{'AI 没有返回内容': 'AI returned nothing'};
 
 /// 一篇笔记一段对话：消息、流式状态与落盘都在这里。
 class AiChatController extends ChangeNotifier {
@@ -44,8 +47,7 @@ class AiChatController extends ChangeNotifier {
     if (!_disposed) notifyListeners();
   }
 
-  static const String defaultSystem =
-      '你是「此记」的写作助手。请理解用户笔记的上下文，用克制、自然的中文回答；'
+  static const String defaultSystem = '你是「此记」的写作助手。请理解用户笔记的上下文，用克制、自然的中文回答；'
       '不要虚构事实，不要添加与写作无关的闲聊。用户要求改写时，只输出改写后的正文。';
 
   String _id() {
@@ -77,6 +79,7 @@ class AiChatController extends ChangeNotifier {
 
   Future<void> send({
     required String prompt,
+    String? display,
     String action = '',
     String system = '',
     String quote = '',
@@ -107,7 +110,8 @@ class AiChatController extends ChangeNotifier {
       AiMessage(
         id: _id(),
         role: AiRole.user,
-        text: text,
+        text: display ?? text,
+        prompt: display == null ? null : text,
         at: DateTime.now(),
         action: action,
         quote: quote,
@@ -142,7 +146,7 @@ class AiChatController extends ChangeNotifier {
       if (service.cancelled) {
         _appendPartial(quoteStart, quoteEnd, revision, action, quote);
       } else if (answer.isEmpty) {
-        _appendError('AI 没有返回内容', action);
+        _appendError(tr('AI 没有返回内容', null, _en), action);
       } else {
         conversation.messages.add(
           AiMessage(
@@ -256,7 +260,8 @@ class AiChatController extends ChangeNotifier {
     await _persist();
     if (_generation != generation || _stopped || _disposed) return;
     await send(
-      prompt: user.text,
+      prompt: user.prompt ?? user.text,
+      display: user.prompt == null ? null : user.text,
       action: user.action,
       system: conversation.system,
       quote: user.quote,
@@ -274,9 +279,8 @@ class AiChatController extends ChangeNotifier {
     for (final message in messages.reversed) {
       if (result.length >= maxMessages) break;
       if (message.error) continue;
-      final text = message.text.length > 6000
-          ? message.text.substring(0, 6000)
-          : message.text;
+      final raw = message.prompt ?? message.text;
+      final text = raw.length > 6000 ? raw.substring(0, 6000) : raw;
       if (text.trim().isEmpty) continue;
       if (total + text.length > maxChars) break;
       total += text.length;
@@ -296,7 +300,8 @@ class AiChatController extends ChangeNotifier {
     }
     var total = 0;
     for (var i = conversation.messages.length - 1; i >= 0; i--) {
-      total += conversation.messages[i].text.length;
+      final message = conversation.messages[i];
+      total += (message.prompt ?? message.text).length;
       if (total > 120000) {
         conversation.messages.removeRange(0, i + 1);
         break;

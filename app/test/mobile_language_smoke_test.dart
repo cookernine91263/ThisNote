@@ -57,7 +57,6 @@ void main() {
     expect(tester.takeException(), isNull, reason: 'boot');
 
     for (final view in const [
-      'today',
       'all',
       'tags',
       'trash',

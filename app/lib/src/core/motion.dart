@@ -2,10 +2,10 @@ import 'package:flutter/material.dart';
 
 /// 全站动效语言：短、克制、有回弹，但不喧宾夺主。
 class Motion {
-  static const fast = Duration(milliseconds: 120);
-  static const base = Duration(milliseconds: 180);
+  static const fast = Duration(milliseconds: 160);
+  static const base = Duration(milliseconds: 260);
   static const slow = Duration(milliseconds: 440);
-  static const page = Duration(milliseconds: 180);
+  static const page = Duration(milliseconds: 520);
   static const breathe = Duration(milliseconds: 2400);
 
   static Duration durationOf(BuildContext context, Duration duration) =>

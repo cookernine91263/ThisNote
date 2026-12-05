@@ -473,9 +473,9 @@ class _NoteListPanelState extends State<NoteListPanel> {
       final state = context.read<AppState>();
       state.setQuery('');
       // 关掉搜索后回到进入搜索前的范围；旧的 _filterQuery 也在这里清掉。
-      const scopes = {'today', 'all', 'time', 'favorites', 'tags', 'trash'};
+      const scopes = {'all', 'time', 'favorites', 'tags', 'trash'};
       state.setView(
-        scopes.contains(state.listView) ? state.listView : 'today',
+        scopes.contains(state.listView) ? state.listView : 'all',
       );
       return;
     }
@@ -1040,7 +1040,6 @@ class _NoteListPanelState extends State<NoteListPanel> {
         ? _t('未分类')
         : state.folderById(state.folderFilter)?.name;
     final title = switch (state.view) {
-      'today' => _t('今日'),
       'all' => folderName ?? _t('全部笔记'),
       'time' => _t('时间'),
       'tags' => state.tagFilter == null ? _t('标签') : '# ${state.tagFilter}',
@@ -1059,7 +1058,6 @@ class _NoteListPanelState extends State<NoteListPanel> {
     }
     final breadcrumb = [_t('全部'), ...path.reversed].join(' / ');
     final subtitle = switch (state.view) {
-      'today' => dateLabel(DateTime.now()),
       'time' => _t('按日期翻看写过的字'),
       'tags' => state.tagFilter == null
           ? _t('按标签整理你的文字')
@@ -1073,9 +1071,8 @@ class _NoteListPanelState extends State<NoteListPanel> {
       _ => '',
     };
     final notes = state.visibleNotes;
-    // 今日 / 全部 / 时间 / 标签 是同一个页面里的范围，标题样式也统一。
+    // 全部 / 时间 / 收藏 / 标签 是同一个页面里的范围，标题样式也统一。
     final listScope = const {
-      'today',
       'all',
       'time',
       'favorites',
@@ -1849,10 +1846,9 @@ class _NoteListPanelState extends State<NoteListPanel> {
     );
   }
 
-  /// 今日 / 全部 / 时间 / 标签 现在共用一个列表页，这条切换条就是页面的范围开关。
+  /// 全部 / 时间 / 收藏 / 标签 共用一个列表页，这条切换条就是页面的范围开关。
   Widget _scopeBar(BuildContext context, AppState state) {
     final items = <({String view, String label, IconData icon})>[
-      (view: 'today', label: _t('今日'), icon: LucideIcons.sun),
       (view: 'all', label: _t('全部'), icon: LucideIcons.library),
       (view: 'time', label: _t('时间'), icon: LucideIcons.clock),
       (view: 'favorites', label: _t('收藏'), icon: LucideIcons.heart),
@@ -1934,7 +1930,6 @@ class _NoteListPanelState extends State<NoteListPanel> {
     final text = switch (state.view) {
       'trash' => _t('回收站是空的'),
       'search' => _t('没有找到相关的文字'),
-      'today' => _t('今天还是一张白纸'),
       'favorites' => _t('还没有收藏的文字'),
       'tags' => state.tagFilter == null ? _t('还没有标签') : _t('这个标签下还没有文字'),
       _ => _t('还没有笔记'),
@@ -3515,7 +3510,6 @@ class _MobileMenuRow extends StatelessWidget {
 /// 英文文案。键是界面里的中文原文，值是对应的英文。
 const Map<String, String> _en = <String, String>{
   // 顶部标题与说明
-  '今日': 'Today',
   '全部笔记': 'All notes',
   '时间': 'Timeline',
   '标签': 'Tags',

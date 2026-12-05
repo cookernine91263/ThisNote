@@ -25,7 +25,7 @@ void main() {
         .setMockMethodCallHandler(windowChannel, null);
   });
 
-  testWidgets('今日 / 全部 / 标签 共用一个笔记页并记住上次范围', (tester) async {
+  testWidgets('全部 / 时间 / 标签 共用一个笔记页并记住上次范围', (tester) async {
     tester.view.physicalSize = const Size(1280, 800);
     tester.view.devicePixelRatio = 1.0;
     addTearDown(tester.view.reset);
@@ -65,7 +65,7 @@ void main() {
     expect(state.view, 'all');
     expect(state.settings.lastListView, 'all');
 
-    // 去设置再回来：仍停在「全部」，而不是跳回今日。
+    // 去设置再回来：仍停在「全部」，而不是跳回默认范围。
     await tester.tap(find.byTooltip('设置'));
     await tester.pump(const Duration(milliseconds: 350));
     expect(state.view, 'settings');

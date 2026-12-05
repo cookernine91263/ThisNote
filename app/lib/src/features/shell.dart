@@ -76,7 +76,7 @@ class _AppShellState extends State<AppShell>
     if (state == AppLifecycleState.paused ||
         state == AppLifecycleState.inactive ||
         state == AppLifecycleState.hidden) {
-      context.read<AppState>().saveNow();
+      context.read<AppState>().saveOnDeactivate();
     }
   }
 
@@ -275,11 +275,23 @@ class _AppShellState extends State<AppShell>
     final body = mobile
         ? _MobileShell(state: state, primaryEditorKey: _primaryEditorKey)
         : _desktopShell(state, view, zen, hasSecondary: hasSecondary);
-    if (zen || !Platform.isWindows) return body;
+    if (!Platform.isWindows) return body;
+    // 专注切换只把标题栏卷起来，不要换掉外层结构。
+    // 之前这里直接 `return body`，Material 和 Focus 的类型一变，
+    // 整个 Scaffold 连同侧栏、列表都会被卸载重建，_AnimatedWidth 的
+    // 收起动画因此变成瞬移。
     return Material(
       child: Column(
         children: [
-          const WindowTitleBar(),
+          ClipRect(
+            child: AnimatedAlign(
+              duration: Motion.durationOf(context, Motion.base),
+              curve: Motion.enter,
+              alignment: Alignment.topCenter,
+              heightFactor: zen ? 0 : 1,
+              child: const WindowTitleBar(),
+            ),
+          ),
           Expanded(child: body),
         ],
       ),
@@ -293,7 +305,7 @@ class _AppShellState extends State<AppShell>
     required bool hasSecondary,
   }) {
     final showList =
-        const ['today', 'all', 'time', 'favorites', 'tags', 'trash', 'search']
+        const ['all', 'time', 'favorites', 'tags', 'trash', 'search']
             .contains(view);
     final writing = showList || (view == 'board' && state.current != null);
     final page = switch (view) {
@@ -327,13 +339,6 @@ class _AppShellState extends State<AppShell>
                 width: listWidth,
                 active: !zen && showList && !_listCollapsed,
                 onCollapse: () => setState(() => _listCollapsed = true),
-              ),
-            ),
-            _AnimatedWidth(
-              visible: !zen && showList && _listCollapsed,
-              width: 22,
-              child: _CollapsedListHandle(
-                onExpand: () => setState(() => _listCollapsed = false),
               ),
             ),
             Expanded(
@@ -372,6 +377,29 @@ class _AppShellState extends State<AppShell>
                         child: page,
                       ),
                     ),
+                    if (!zen && showList)
+                      Positioned(
+                        left: 0,
+                        top: 70,
+                        child: IgnorePointer(
+                          ignoring: !_listCollapsed,
+                          child: AnimatedOpacity(
+                            duration: Motion.durationOf(context, Motion.fast),
+                            opacity: _listCollapsed ? 1 : 0,
+                            child: AnimatedSlide(
+                              duration: Motion.durationOf(context, Motion.base),
+                              curve: Motion.enter,
+                              offset: _listCollapsed
+                                  ? Offset.zero
+                                  : const Offset(-0.6, 0),
+                              child: _CollapsedListHandle(
+                                onExpand: () =>
+                                    setState(() => _listCollapsed = false),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
                   ],
                 ),
               ),
@@ -428,12 +456,12 @@ class _AppShellState extends State<AppShell>
   }
 }
 
-/// 「笔记」入口只认这三个范围。记住的上次范围如果落在回收站或搜索，
-/// 就回到今日，免得点进去是一片空白。
+/// 「笔记」入口只认这几个范围。记住的上次范围如果落在回收站或搜索，
+/// 就回到全部，免得点进去是一片空白。
 String _noteScope(String lastListView) =>
-    const {'today', 'all', 'time', 'favorites', 'tags'}.contains(lastListView)
+    const {'all', 'time', 'favorites', 'tags'}.contains(lastListView)
         ? lastListView
-        : 'today';
+        : 'all';
 
 class _MobileShell extends StatefulWidget {
   const _MobileShell({required this.state, required this.primaryEditorKey});
@@ -523,7 +551,7 @@ class _MobileShellState extends State<_MobileShell> {
               state.setView('settings');
               break;
             default:
-              // 回到上次看的范围（今日 / 全部 / 标签），而不是每次都跳回今日。
+              // 回到上次看的范围（全部 / 时间 / 标签），而不是每次都跳回全部。
               state.setView(_noteScope(state.listView));
           }
         },
@@ -550,41 +578,40 @@ class _CollapsedListHandle extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final c = AppPalette.of(context);
-    return Container(
-      decoration: BoxDecoration(
-        color: c.surface,
-        border: Border(right: BorderSide(color: c.line)),
-      ),
-      child: Align(
-        alignment: Alignment.topCenter,
-        child: Padding(
-          padding: const EdgeInsets.only(top: 74),
-          child: Tooltip(
-            message: _t('展开笔记列表'),
-            child: GestureDetector(
-              behavior: HitTestBehavior.opaque,
-              onTap: onExpand,
-              child: Container(
-                width: 18,
-                height: 44,
-                decoration: BoxDecoration(
-                  color: c.accentSoft,
-                  borderRadius: const BorderRadius.horizontal(
-                    right: Radius.circular(6),
-                  ),
-                  border: Border.all(
-                    color: c.accent.withValues(alpha: 0.3),
-                  ),
+    return Tooltip(
+      message: _t('展开笔记列表'),
+      child: HoverBuilder(
+        builder: (context, hovered, t) {
+          final borderColor = hovered ? c.lineStrong : c.line;
+          final border = BorderSide(color: borderColor);
+          return GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTap: onExpand,
+            child: Container(
+              width: 18,
+              height: 44,
+              decoration: BoxDecoration(
+                color: Color.lerp(c.surface, c.surfaceAlt, t)!,
+                borderRadius: const BorderRadius.horizontal(
+                  right: Radius.circular(8),
                 ),
-                child: Icon(
-                  LucideIcons.panelLeftOpen,
-                  size: 12,
-                  color: c.accent,
-                ),
+                border: Border(top: border, right: border, bottom: border),
+                boxShadow: [
+                  BoxShadow(
+                    color: c.shadow.withValues(alpha: c.isDark ? 0.45 : 0.12),
+                    blurRadius: 10,
+                    offset: const Offset(3, 4),
+                  ),
+                ],
+              ),
+              child: Icon(
+                LucideIcons.panelLeftOpen,
+                size: 12,
+                color: hovered ? c.accent : c.inkMuted,
               ),
             ),
-          ),
-        ),
+          );
+        },
       ),
     );
   }
@@ -604,9 +631,7 @@ class _AnimatedWidth extends StatelessWidget {
   Widget build(BuildContext context) {
     return ClipRect(
       child: AnimatedContainer(
-        duration: MediaQuery.disableAnimationsOf(context)
-            ? Duration.zero
-            : Motion.fast,
+        duration: Motion.durationOf(context, Motion.base),
         curve: Motion.spring,
         width: visible ? width : 0,
         child: OverflowBox(
@@ -660,13 +685,12 @@ class _Rail extends StatelessWidget {
             child: const BrandIcon(size: 32),
           ),
           const SizedBox(height: 20),
-          // 今日 / 全部 / 标签 已经是同一个列表页里的范围切换，
+          // 全部 / 时间 / 标签 已经是同一个列表页里的范围切换，
           // 侧栏只留一个「笔记」入口，点进去回到上次看的范围。
           _RailItem(
             icon: LucideIcons.notebook,
             label: _t('笔记'),
             active: const {
-              'today',
               'all',
               'time',
               'favorites',
@@ -1055,7 +1079,6 @@ const Map<String, String> _en = <String, String>{
   '有改动尚未保存，请先重试': 'Some changes could not be saved. Retry before closing.',
   '退出前保存失败：{error}': 'Could not save before closing: {error}',
   // 侧边栏（76px，英文标签尽量不超过 8 个字符）
-  '今日': 'Today',
   '全部': 'All',
   '日历': 'Calendar',
   '标签': 'Tags',

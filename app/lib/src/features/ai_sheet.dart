@@ -30,8 +30,8 @@ const Map<String, String> _en = <String, String>{
   '保留语气的英文译文': 'English that keeps the tone',
   '保留语气的日文译文': 'Japanese that keeps the tone',
   '先配置 AI 助手': 'Set up the AI assistant first',
-  '此记不绑定任何厂商。你可以在设置里填写任意 OpenAI 兼容接口的地址、模型与 API Key。\n\n只有在点击 AI 功能时，选中的文字才会被发送。':
-      'ThisNote is not tied to any vendor. In Settings you can enter the address, model and API key of any OpenAI-compatible endpoint.\n\nText is only sent when you tap an AI action.',
+  '此记不绑定任何厂商。你可以在设置里填写任意 OpenAI 兼容接口的地址、模型与 API Key。\n\n润色、扩写、压缩和翻译只发送选中的文字；续写、起标题和提纲会发送当前正文（最多 6000 字）。对话只发送你输入的内容和引用的段落。':
+      'ThisNote is not tied to any vendor. In Settings you can enter the address, model and API key of any OpenAI-compatible endpoint.\n\nPolish, expand, condense and translate send only the selected text. Continue, title and outline send the current note (up to 6,000 characters). Chat sends only what you type and the paragraphs you quote.',
   '稍后': 'Later',
   '去设置': 'Open settings',
   '先选中一段文字，再让 AI 帮忙': 'Select some text first, then ask AI',
@@ -56,7 +56,7 @@ const Map<String, String> _en = <String, String>{
   '标准': 'Standard',
   '深入': 'Deep',
   '放弃': 'Discard',
-  '替换选中': 'Replace selection',
+  '替换引用': 'Replace quote',
   '插入': 'Insert',
 };
 
@@ -164,7 +164,7 @@ Future<bool?> showAiConfigure(BuildContext context, AppState state) async {
         ),
       ),
       content: Text(
-        _t('此记不绑定任何厂商。你可以在设置里填写任意 OpenAI 兼容接口的地址、模型与 API Key。\n\n只有在点击 AI 功能时，选中的文字才会被发送。'),
+        _t('此记不绑定任何厂商。你可以在设置里填写任意 OpenAI 兼容接口的地址、模型与 API Key。\n\n润色、扩写、压缩和翻译只发送选中的文字；续写、起标题和提纲会发送当前正文（最多 6000 字）。对话只发送你输入的内容和引用的段落。'),
         style: TextStyle(
           fontFamily: 'NotoSansSC',
           fontSize: 12,
@@ -706,7 +706,7 @@ class _AiStreamingState extends State<_AiStreaming> {
                     ),
                     onPressed: () => Navigator.of(context).pop(true),
                     child: Text(
-                      canReplace ? _t('替换选中') : _t('插入'),
+                      canReplace ? _t('替换引用') : _t('插入'),
                       style: const TextStyle(fontSize: 11.5),
                     ),
                   ),

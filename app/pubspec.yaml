@@ -1,7 +1,7 @@
 name: this_note
 description: "此记 · ThisNote — 安静而强大的本地优先写作空间"
 publish_to: 'none'
-version: 2.2.0+9
+version: 2.3.0+10
 
 environment:
   sdk: ^3.13.0
@@ -67,6 +67,8 @@ flutter:
     - assets/board/white-paper.webp
     - assets/brand/icon_256.png
     - assets/brand/icon_dark_256.png
+    - assets/illustrations/empty-writing-page-light.png
+    - assets/illustrations/empty-writing-page-dark.png
   fonts:
     - family: NotoSansSC
       fonts:

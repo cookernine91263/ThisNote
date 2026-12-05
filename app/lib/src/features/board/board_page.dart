@@ -1,13 +1,21 @@
+import 'dart:io';
 import 'dart:math' as math;
 import 'dart:ui' show PathMetric, Tangent, lerpDouble;
+import 'dart:ui' as ui;
 
+import 'package:file_selector/file_selector.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
+import 'package:path/path.dart' as p;
+import 'package:path_provider/path_provider.dart';
 import 'package:provider/provider.dart';
+import 'package:share_plus/share_plus.dart';
 import 'package:uuid/uuid.dart';
 
+import '../../core/format.dart';
 import '../../core/i18n.dart';
 import '../../core/motion.dart';
 import '../../core/responsive.dart';
@@ -19,12 +27,21 @@ import '../../state/app_state.dart';
 import '../../state/board_controller.dart';
 import 'board_card.dart';
 import 'board_chrome.dart';
+import 'board_menus.dart';
+import 'board_minimap.dart';
+import 'board_tints.dart';
 
+part 'board_export.dart';
+part 'board_guides.dart';
 part 'board_links.dart';
 
 const double _zonesBarHeight = 52;
 const double _minScale = 0.25;
 const double _maxScale = 2.6;
+
+/// 鼠标拖动的起手容差：低于这个距离的位移仍然算点击。
+/// 系统给鼠标的平移判定只有 2px，手一抖点击就会变成挪动几像素。
+const double _cardDragSlop = 6;
 const _flickPause = Duration(milliseconds: 80);
 
 class BoardPage extends StatefulWidget {
@@ -82,15 +99,27 @@ class _BoardPageState extends State<BoardPage> with TickerProviderStateMixin {
   )..addListener(_tickLinks);
   Map<String, double> _selectionFrom = {};
 
+  late final AnimationController _arrangeC = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 320),
+  )..addListener(_onArrangeTick);
+  Map<String, Offset> _arrangeFrom = {};
+
+  final FocusNode _keyFocus = FocusNode(debugLabel: 'board');
+
   String? _showcaseId;
-  ({NoteMeta note, String text, Rect rect})? _removedShowcase;
+  ({NoteMeta note, String text, Rect rect, String tint})? _removedShowcase;
   String? _selectedLinkId;
   Offset _chipAnchor = Offset.zero;
 
   String? _dragId;
   Offset? _dragPos;
   Offset _dragOrigin = Offset.zero;
+  int _dragOriginZ = 0;
   Offset _dragStartGlobal = Offset.zero;
+  bool _dragArmed = false;
+  List<_Guide> _guides = const [];
+  bool _dragSnapped = false;
 
   String? _linkFrom;
   String? _linkTarget;
@@ -101,6 +130,7 @@ class _BoardPageState extends State<BoardPage> with TickerProviderStateMixin {
 
   BoardStroke? _draft;
   int _pointers = 0;
+  List<_ErasedItem> _eraseBatch = [];
 
   double _baseScale = 1;
   Offset _gestureWorldOrigin = Offset.zero;
@@ -113,7 +143,10 @@ class _BoardPageState extends State<BoardPage> with TickerProviderStateMixin {
   Color? _brushColor;
   double _brushWidth = 2;
 
-  final List<_Undo> _undo = [];
+  final List<_Edit> _history = [];
+  final List<_Edit> _redoStack = [];
+  bool? _minimapOn;
+  bool _autoMinimap = false;
   bool _panelOpen = false;
   String _panelQuery = '';
   final Set<String> _panelSelected = {};
@@ -128,6 +161,8 @@ class _BoardPageState extends State<BoardPage> with TickerProviderStateMixin {
     _snapC.dispose();
     _draftExitC.dispose();
     _selectionC.dispose();
+    _arrangeC.dispose();
+    _keyFocus.dispose();
     _clearLinkAnimations();
     _linkTick.dispose();
     super.dispose();
@@ -151,6 +186,322 @@ class _BoardPageState extends State<BoardPage> with TickerProviderStateMixin {
     kBoardCardWidth * _scale,
     kBoardCardHeight * _scale,
   );
+
+  // ---------------------------------------------------------------------------
+  // 历史
+  // ---------------------------------------------------------------------------
+
+  void _recordEdit(void Function() undo, void Function() redo) {
+    _history.add(_Edit(undo, redo));
+    if (_history.length > 50) _history.removeAt(0);
+    _redoStack.clear();
+  }
+
+  void _undoEdit() {
+    if (_history.isEmpty) return;
+    final edit = _history.removeLast();
+    edit.undo();
+    _redoStack.add(edit);
+    if (mounted) setState(() {});
+  }
+
+  void _redoEdit() {
+    if (_redoStack.isEmpty) return;
+    final edit = _redoStack.removeLast();
+    edit.redo();
+    _history.add(edit);
+    if (mounted) setState(() {});
+  }
+
+  void _onArrangeTick() {
+    if (!mounted) return;
+    if (_arrangeC.isAnimating) {
+      setState(() {});
+    } else {
+      setState(() => _arrangeFrom = {});
+    }
+  }
+
+  /// 把模型挪到 [target]，视觉上从当前落点滑过去。
+  void _moveCardsAnimated(Map<String, Offset> target) {
+    final board = context.read<AppState>().boards.byId(_boardId);
+    if (board == null) return;
+    final from = <String, Offset>{
+      for (final id in target.keys)
+        if (board.cards[id] case final card?) id: Offset(card.x, card.y),
+    };
+    _arrangeFrom = from;
+    final controller = context.read<AppState>().boards;
+    controller.moveCards(board.id, target);
+    if (MediaQuery.disableAnimationsOf(context)) {
+      _arrangeC.value = 1;
+      setState(() => _arrangeFrom = {});
+      return;
+    }
+    _arrangeC.forward(from: 0);
+  }
+
+  void _arrangeBoard(Board board) {
+    final notes = _notesFor(board)
+        .where((note) => board.cards.containsKey(note.id))
+        .toList();
+    if (notes.length < 2) return;
+    final before = <String, Offset>{
+      for (final note in notes)
+        if (board.cards[note.id] case final card?)
+          note.id: Offset(card.x, card.y),
+    };
+    final ordered = [...notes]
+      ..sort((a, b) {
+        final ra = board.cards[a.id]!.rect;
+        final rb = board.cards[b.id]!.rect;
+        final byTop = ra.top.compareTo(rb.top);
+        return byTop != 0 ? byTop : ra.left.compareTo(rb.left);
+      });
+    final controller = context.read<AppState>().boards;
+    controller.arrangeCards(board.id, ordered.map((n) => n.id).toList());
+    final after = <String, Offset>{
+      for (final note in ordered)
+        if (board.cards[note.id] case final card?)
+          note.id: Offset(card.x, card.y),
+    };
+    if (before.length != after.length) return;
+    var same = true;
+    for (final entry in after.entries) {
+      if (before[entry.key] != entry.value) {
+        same = false;
+        break;
+      }
+    }
+    if (same) return;
+    _arrangeFrom = before;
+    if (!MediaQuery.disableAnimationsOf(context)) {
+      _arrangeC.forward(from: 0);
+    } else {
+      _arrangeFrom = {};
+    }
+    _recordEdit(
+      () => _moveCardsAnimated(before),
+      () => _moveCardsAnimated(after),
+    );
+  }
+
+  // ---------------------------------------------------------------------------
+  // 卡片菜单
+  // ---------------------------------------------------------------------------
+
+  Future<void> _openCardMenu(Board board, String id, Offset global) async {
+    final note = context.read<AppState>().metaById(id);
+    if (note == null) return;
+    final mobile = Breakpoints.isMobile(MediaQuery.sizeOf(context).width);
+    final action = await showBoardCardMenu(
+      context,
+      note: note,
+      position: global,
+      mobile: mobile,
+      canRemove: !board.isAll,
+    );
+    if (!mounted || action == null) return;
+    _keyFocus.requestFocus();
+    switch (action) {
+      case BoardCardAction.open:
+        _openShowcase(id);
+      case BoardCardAction.bringFront:
+        _moveCardZ(board, id, front: true);
+      case BoardCardAction.sendBack:
+        _moveCardZ(board, id, front: false);
+      case BoardCardAction.tint:
+        final current = board.cards[id]?.tint ?? 'paper';
+        final picked = await showBoardTintPicker(
+          context,
+          current: current,
+          mobile: mobile,
+        );
+        if (!mounted || picked == null || picked == current) return;
+        _setCardTint(board, id, picked);
+      case BoardCardAction.remove:
+        _removeCard(board, id);
+    }
+  }
+
+  void _moveCardZ(Board board, String id, {required bool front}) {
+    final card = board.cards[id];
+    if (card == null) return;
+    final from = card.z;
+    final controller = context.read<AppState>().boards;
+    if (front) {
+      controller.bringToFront(board.id, id);
+    } else {
+      controller.sendToBack(board.id, id);
+    }
+    final to = board.cards[id]?.z ?? from;
+    if (to == from) return;
+    _recordEdit(
+      () => controller.setCardZ(board.id, id, from),
+      () => controller.setCardZ(board.id, id, to),
+    );
+  }
+
+  void _setCardTint(Board board, String id, String tint) {
+    final card = board.cards[id];
+    if (card == null) return;
+    final from = card.tint;
+    final controller = context.read<AppState>().boards;
+    controller.setTint(board.id, id, tint);
+    _recordEdit(
+      () => controller.setTint(board.id, id, from),
+      () => controller.setTint(board.id, id, tint),
+    );
+  }
+
+  /// 从白板移出一张卡片（含关联连线），并留下可撤销的记录。
+  void _removeCard(Board board, String id, {Rect? fromRect, String? text}) {
+    final card = board.cards[id];
+    final note = context.read<AppState>().metaById(id);
+    if (card == null || note == null) return;
+    final snapshot = BoardCard(
+      noteId: card.noteId,
+      x: card.x,
+      y: card.y,
+      z: card.z,
+      rotation: card.rotation,
+      tint: card.tint,
+    );
+    final links = board.links
+        .where((l) => l.fromId == id || l.toId == id)
+        .map((l) => BoardLink(id: l.id, fromId: l.fromId, toId: l.toId))
+        .toList(growable: false);
+    for (final link in links) {
+      _retireLink(board, link);
+      _forgetLink(link.id);
+    }
+    if (_showcaseId == id) {
+      setState(
+        () => _removedShowcase = (
+          note: note,
+          text: text ?? context.read<AppState>().noteText(id),
+          rect: fromRect ?? _cardScreenRect(card),
+          tint: card.tint,
+        ),
+      );
+      _closeShowcase();
+    }
+    final controller = context.read<AppState>().boards;
+    controller.removeNote(board.id, id);
+    _recordEdit(() {
+      controller.restoreCard(board.id, snapshot);
+      for (final link in links) {
+        controller.restoreLink(board.id, link);
+      }
+    }, () => controller.removeNote(board.id, id));
+  }
+
+  // ---------------------------------------------------------------------------
+  // 键盘
+  // ---------------------------------------------------------------------------
+
+  bool get _editingText {
+    final focus = FocusManager.instance.primaryFocus;
+    return focus?.context?.findAncestorStateOfType<EditableTextState>() != null;
+  }
+
+  Board? _currentBoard() {
+    final controller = context.read<AppState>().boards;
+    return controller.byId(_boardId) ?? controller.allBoard;
+  }
+
+  KeyEventResult _onKey(FocusNode node, KeyEvent event) {
+    if (event is! KeyDownEvent || _editingText) return KeyEventResult.ignored;
+    final keys = HardwareKeyboard.instance;
+    final mod = keys.isControlPressed || keys.isMetaPressed;
+    final key = event.logicalKey;
+    if (mod && key == LogicalKeyboardKey.keyZ) {
+      keys.isShiftPressed ? _redoEdit() : _undoEdit();
+      return KeyEventResult.handled;
+    }
+    if (mod && key == LogicalKeyboardKey.keyY) {
+      _redoEdit();
+      return KeyEventResult.handled;
+    }
+    if (key == LogicalKeyboardKey.escape) {
+      if (_showcaseId != null) {
+        _closeShowcase();
+        return KeyEventResult.handled;
+      }
+      if (_panelOpen) {
+        setState(() => _panelOpen = false);
+        return KeyEventResult.handled;
+      }
+      if (_selectedLinkId != null) {
+        _selectLink(null);
+        return KeyEventResult.handled;
+      }
+      if (_tool != BoardTool.select) {
+        final board = _currentBoard();
+        if (board != null) _selectTool(board, BoardTool.select);
+        return KeyEventResult.handled;
+      }
+      return KeyEventResult.ignored;
+    }
+    if (key == LogicalKeyboardKey.delete ||
+        key == LogicalKeyboardKey.backspace) {
+      if (_selectedLinkId != null) {
+        _deleteSelectedLink();
+        return KeyEventResult.handled;
+      }
+      return KeyEventResult.ignored;
+    }
+    if (mod || keys.isAltPressed) return KeyEventResult.ignored;
+    final board = _currentBoard();
+    if (board == null) return KeyEventResult.ignored;
+    switch (key) {
+      case LogicalKeyboardKey.keyV:
+        _selectTool(board, BoardTool.select);
+        return KeyEventResult.handled;
+      case LogicalKeyboardKey.keyL:
+        _selectTool(board, BoardTool.link);
+        return KeyEventResult.handled;
+      case LogicalKeyboardKey.keyP:
+        _selectTool(board, BoardTool.draw);
+        return KeyEventResult.handled;
+      case LogicalKeyboardKey.keyE:
+        _selectTool(board, BoardTool.erase);
+        return KeyEventResult.handled;
+      case LogicalKeyboardKey.equal:
+      case LogicalKeyboardKey.add:
+      case LogicalKeyboardKey.numpadAdd:
+        _zoomBy(1.25);
+        return KeyEventResult.handled;
+      case LogicalKeyboardKey.minus:
+      case LogicalKeyboardKey.numpadSubtract:
+        _zoomBy(0.8);
+        return KeyEventResult.handled;
+      case LogicalKeyboardKey.digit0:
+      case LogicalKeyboardKey.numpad0:
+        _fitToContent();
+        return KeyEventResult.handled;
+    }
+    return KeyEventResult.ignored;
+  }
+
+  // ---------------------------------------------------------------------------
+  // 小地图
+  // ---------------------------------------------------------------------------
+
+  void _centerOn(Offset world) {
+    if (_viewport == Size.zero) return;
+    setState(() {
+      _offset = Offset(
+        _viewport.width / 2 - world.dx * _scale,
+        _viewport.height / 2 - world.dy * _scale,
+      );
+    });
+    _persistView();
+  }
+
+  void _toggleMinimap() {
+    setState(() => _minimapOn = !(_minimapOn ?? _autoMinimap));
+  }
 
   // ---------------------------------------------------------------------------
   // 视口
@@ -375,7 +726,10 @@ class _BoardPageState extends State<BoardPage> with TickerProviderStateMixin {
   void _deleteSelectedLink() {
     final id = _selectedLinkId;
     final board = context.read<AppState>().boards.byId(_boardId);
-    if (id != null && board != null) _removeLink(board, id, splitAt: 0.5);
+    if (id == null || board == null) return;
+    final link = board.links.where((link) => link.id == id).firstOrNull;
+    if (link == null) return;
+    _deleteLinkWithHistory(board, link, splitAt: 0.5);
   }
 
   // ---------------------------------------------------------------------------
@@ -441,11 +795,14 @@ class _BoardPageState extends State<BoardPage> with TickerProviderStateMixin {
       return;
     }
     _dragOrigin = Offset(card.x, card.y);
+    _dragOriginZ = card.z;
     setState(() {
       _dragId = id;
-      _dragPos = _dragOrigin;
+      _dragPos = null;
+      _dragArmed = false;
+      _guides = const [];
+      _dragSnapped = false;
     });
-    context.read<AppState>().boards.bringToFront(_boardId, id);
   }
 
   void _onCardPanUpdate(Board board, String id, DragUpdateDetails details) {
@@ -454,9 +811,30 @@ class _BoardPageState extends State<BoardPage> with TickerProviderStateMixin {
       return;
     }
     if (_dragId != id) return;
+    final delta = (details.globalPosition - _dragStartGlobal) / _scale;
+    if (!_dragArmed && delta.distance < _cardDragSlop) return;
+    if (!_dragArmed) {
+      context.read<AppState>().boards.bringToFront(_boardId, id);
+    }
+    final raw = _dragOrigin + delta;
+    final others = <Rect>[
+      for (final entry in board.cards.entries)
+        if (entry.key != id && entry.value.rect.isFinite) entry.value.rect,
+    ];
+    final snap = HardwareKeyboard.instance.isAltPressed
+        ? _SnapResult(raw, const [])
+        : _snapCardPosition(
+            Rect.fromLTWH(raw.dx, raw.dy, kBoardCardWidth, kBoardCardHeight),
+            others,
+            6 / _scale,
+          );
+    final snapped = snap.guides.isNotEmpty;
+    if (snapped && !_dragSnapped) HapticFeedback.selectionClick();
+    _dragSnapped = snapped;
     setState(() {
-      _dragPos =
-          _dragOrigin + (details.globalPosition - _dragStartGlobal) / _scale;
+      _dragArmed = true;
+      _dragPos = snap.position;
+      _guides = snap.guides;
     });
   }
 
@@ -466,12 +844,37 @@ class _BoardPageState extends State<BoardPage> with TickerProviderStateMixin {
       _finishDraft(board, commit: true);
       return;
     }
-    if (_dragId != id || _dragPos == null) return;
-    context.read<AppState>().boards.moveCard(_boardId, id, _dragPos!);
+    if (_dragId != id) return;
+    final armed = _dragArmed;
+    final pos = _dragPos;
+    final from = _dragOrigin;
+    final fromZ = _dragOriginZ;
     setState(() {
       _dragId = null;
       _dragPos = null;
+      _dragArmed = false;
+      _guides = const [];
+      _dragSnapped = false;
     });
+    if (!armed || pos == null) {
+      // 拖动没有真正开始：把它当成一次点击，打开卡片展区。
+      if (_tool == BoardTool.select) _openShowcase(id);
+      return;
+    }
+    final controller = context.read<AppState>().boards;
+    controller.moveCard(_boardId, id, pos);
+    final toZ = board.cards[id]?.z ?? fromZ;
+    if (pos == from && toZ == fromZ) return;
+    _recordEdit(
+      () {
+        controller.moveCard(board.id, id, from);
+        controller.setCardZ(board.id, id, fromZ);
+      },
+      () {
+        controller.moveCard(board.id, id, pos);
+        controller.setCardZ(board.id, id, toZ);
+      },
+    );
   }
 
   void _onCardPanCancel(Board board, String id) {
@@ -480,6 +883,9 @@ class _BoardPageState extends State<BoardPage> with TickerProviderStateMixin {
       setState(() {
         _dragId = null;
         _dragPos = null;
+        _dragArmed = false;
+        _guides = const [];
+        _dragSnapped = false;
       });
     }
   }
@@ -522,15 +928,7 @@ class _BoardPageState extends State<BoardPage> with TickerProviderStateMixin {
 
   void _removeShowcaseCard(Board board, NoteMeta note, String body, Rect rect) {
     if (_removedShowcase != null) return;
-    setState(() => _removedShowcase = (note: note, text: body, rect: rect));
-    for (final link in board.links.toList()) {
-      if (link.fromId == note.id || link.toId == note.id) {
-        _retireLink(board, link);
-        _forgetLink(link.id);
-      }
-    }
-    context.read<AppState>().boards.removeNote(board.id, note.id);
-    _closeShowcase();
+    _removeCard(board, note.id, fromRect: rect, text: body);
   }
 
   Future<void> _openNote(String id) async {
@@ -547,10 +945,18 @@ class _BoardPageState extends State<BoardPage> with TickerProviderStateMixin {
   void _tickLinks() => _linkTick.value++;
 
   Rect? _cardRect(Board board, String id) {
-    final rect = board.cards[id]?.rect;
-    return rect != null && _dragId == id && _dragPos != null
-        ? _dragPos! & rect.size
-        : rect;
+    final card = board.cards[id];
+    if (card == null) return null;
+    var rect = card.rect;
+    if (_dragId == id && _dragPos != null) {
+      rect = _dragPos! & rect.size;
+    }
+    final from = _arrangeFrom[id];
+    if (from != null) {
+      final t = Motion.spring.transform(_arrangeC.value.clamp(0, 1));
+      rect = Rect.lerp(from & rect.size, rect, t)!;
+    }
+    return rect;
   }
 
   _LinkCurve? _curveFor(Board board, BoardLink link) {
@@ -602,13 +1008,15 @@ class _BoardPageState extends State<BoardPage> with TickerProviderStateMixin {
         ? null
         : context.read<AppState>().boards.addLink(board.id, from, target);
     final animate = !MediaQuery.disableAnimationsOf(context);
+    final link = id == null
+        ? null
+        : board.links.where((link) => link.id == id).firstOrNull;
     setState(() {
       _linkFrom = null;
       _linkTarget = null;
       _snapFrom = null;
       _exitingDraft = animate ? curve : null;
       _draftCommittedLinkId = id;
-      if (id != null) _undo.add(_Undo.link(id));
     });
     _snapC.stop();
     if (animate && curve != null) {
@@ -624,6 +1032,14 @@ class _BoardPageState extends State<BoardPage> with TickerProviderStateMixin {
         _linkAnim.remove(id)?.dispose();
         _tickLinks();
       });
+    }
+    if (link != null) {
+      HapticFeedback.lightImpact();
+      final copy = BoardLink(id: link.id, fromId: link.fromId, toId: link.toId);
+      _recordEdit(
+        () => _deleteLinkNow(board.id, copy),
+        () => _restoreLinkNow(board.id, copy),
+      );
     }
   }
 
@@ -660,16 +1076,42 @@ class _BoardPageState extends State<BoardPage> with TickerProviderStateMixin {
     }
   }
 
-  void _removeLink(Board board, String id, {double? splitAt}) {
-    final link = board.links.where((link) => link.id == id).firstOrNull;
-    if (link == null) return;
+  /// 删掉一条连线，但不动历史。撤销 / 重做和手势内部共用。
+  void _deleteLinkNow(String boardId, BoardLink link, {double? splitAt}) {
+    final board = context.read<AppState>().boards.byId(boardId);
+    if (board == null) return;
     _retireLink(board, link, splitAt: splitAt);
-    _forgetLink(id);
-    context.read<AppState>().boards.removeLink(board.id, id);
+    _forgetLink(link.id);
+    context.read<AppState>().boards.removeLink(board.id, link.id);
+  }
+
+  /// 把一条连线放回去，并补一次「落墨」进入动画。
+  void _restoreLinkNow(String boardId, BoardLink link) {
+    final controller = context.read<AppState>().boards;
+    final board = controller.byId(boardId);
+    if (board == null) return;
+    controller.restoreLink(board.id, link);
+    if (MediaQuery.disableAnimationsOf(context)) return;
+    if (board.links.where((l) => l.id == link.id).isEmpty) return;
+    _linkAnim.remove(link.id)?.dispose();
+    final motion = _newLinkMotion(300);
+    _linkAnim[link.id] = motion;
+    motion.forward().whenComplete(() {
+      _linkAnim.remove(link.id)?.dispose();
+      _tickLinks();
+    });
+  }
+
+  void _deleteLinkWithHistory(Board board, BoardLink link, {double? splitAt}) {
+    final copy = BoardLink(id: link.id, fromId: link.fromId, toId: link.toId);
+    _deleteLinkNow(board.id, link, splitAt: splitAt);
+    _recordEdit(
+      () => _restoreLinkNow(board.id, copy),
+      () => _deleteLinkNow(board.id, copy),
+    );
   }
 
   void _forgetLink(String id) {
-    _undo.removeWhere((entry) => entry.isLink && entry.id == id);
     if (_selectedLinkId == id) _selectLink(null);
     if (_draftCommittedLinkId == id) {
       _exitingDraft = null;
@@ -713,6 +1155,7 @@ class _BoardPageState extends State<BoardPage> with TickerProviderStateMixin {
   // ---------------------------------------------------------------------------
 
   void _onPointerDown(PointerDownEvent event) {
+    _keyFocus.requestFocus();
     _stopView();
     _pendingPinch = null;
     _pointers++;
@@ -733,6 +1176,7 @@ class _BoardPageState extends State<BoardPage> with TickerProviderStateMixin {
         );
       });
     } else if (_tool == BoardTool.erase) {
+      _eraseBatch = [];
       _eraseAt(world);
     }
   }
@@ -765,6 +1209,7 @@ class _BoardPageState extends State<BoardPage> with TickerProviderStateMixin {
         );
       }
     }
+    if (_pointers == 0 && _eraseBatch.isNotEmpty) _commitEraseBatch();
     final draft = _draft;
     if (draft == null) return;
     _draft = null;
@@ -775,8 +1220,12 @@ class _BoardPageState extends State<BoardPage> with TickerProviderStateMixin {
         width: draft.width,
         points: draft.points,
       );
-      context.read<AppState>().boards.addStroke(_boardId, stroke);
-      _undo.add(_Undo.stroke(stroke.id));
+      final controller = context.read<AppState>().boards;
+      controller.addStroke(_boardId, stroke);
+      _recordEdit(
+        () => controller.removeStroke(_boardId, stroke.id),
+        () => controller.restoreStroke(_boardId, stroke),
+      );
     }
     setState(() {});
   }
@@ -789,6 +1238,7 @@ class _BoardPageState extends State<BoardPage> with TickerProviderStateMixin {
     // An accepted Flutter drag may fire onPanEnd on pointer cancellation.
     _cancelCardGesture();
     if (_draft != null) setState(() => _draft = null);
+    if (_pointers == 0 && _eraseBatch.isNotEmpty) _commitEraseBatch();
   }
 
   void _eraseAt(Offset world) {
@@ -801,27 +1251,48 @@ class _BoardPageState extends State<BoardPage> with TickerProviderStateMixin {
         (p) => (p - world).distance < radius + stroke.width,
       );
       if (!hit) continue;
+      _eraseBatch.add(_ErasedItem.stroke(stroke));
       controller.removeStroke(_boardId, stroke.id);
-      _undo.removeWhere((u) => !u.isLink && u.id == stroke.id);
     }
     for (final link in board.links.toList()) {
       final curve = _curveFor(board, link);
       final hit = curve?.hit(world, radius, _linkProgress(link.id));
-      if (hit != null) _removeLink(board, link.id, splitAt: hit.fraction);
+      if (hit == null) continue;
+      _eraseBatch.add(
+        _ErasedItem.link(
+          BoardLink(id: link.id, fromId: link.fromId, toId: link.toId),
+        ),
+      );
+      _deleteLinkNow(board.id, link, splitAt: hit.fraction);
     }
   }
 
-  void _undoLast() {
-    if (_undo.isEmpty) return;
-    final last = _undo.removeLast();
+  void _commitEraseBatch() {
+    final batch = _eraseBatch;
+    _eraseBatch = [];
+    if (batch.isEmpty) return;
+    final boardId = _boardId;
     final controller = context.read<AppState>().boards;
-    final board = controller.byId(_boardId);
-    if (last.isLink && board != null) {
-      _removeLink(board, last.id);
-    } else {
-      controller.removeStroke(_boardId, last.id);
-    }
-    setState(() {});
+    _recordEdit(
+      () {
+        for (final item in batch) {
+          if (item.stroke case final stroke?) {
+            controller.restoreStroke(boardId, stroke);
+          } else if (item.link case final link?) {
+            _restoreLinkNow(boardId, link);
+          }
+        }
+      },
+      () {
+        for (final item in batch) {
+          if (item.stroke case final stroke?) {
+            controller.removeStroke(boardId, stroke.id);
+          } else if (item.link case final link?) {
+            _deleteLinkNow(boardId, link);
+          }
+        }
+      },
+    );
   }
 
   // ---------------------------------------------------------------------------
@@ -847,13 +1318,20 @@ class _BoardPageState extends State<BoardPage> with TickerProviderStateMixin {
       _showcaseC.value = 0;
       _dragId = null;
       _dragPos = null;
+      _dragArmed = false;
       _linkFrom = null;
       _linkTarget = null;
       _snapFrom = null;
       _exitingDraft = null;
       _draftCommittedLinkId = null;
       _draft = null;
-      _undo.clear();
+      _history.clear();
+      _redoStack.clear();
+      _guides = const [];
+      _dragSnapped = false;
+      _arrangeC.stop();
+      _arrangeFrom = {};
+      _eraseBatch = [];
       _panelSelected.clear();
       _panelQuery = '';
     });
@@ -867,7 +1345,10 @@ class _BoardPageState extends State<BoardPage> with TickerProviderStateMixin {
     setState(() {
       _tool = tool;
       _draft = null;
+      _guides = const [];
+      _dragSnapped = false;
     });
+    _keyFocus.requestFocus();
   }
 
   Future<void> _createBoard() async {
@@ -880,75 +1361,34 @@ class _BoardPageState extends State<BoardPage> with TickerProviderStateMixin {
     if (name == null || !mounted) return;
     final board = context.read<AppState>().boards.createBoard(name);
     _selectBoard(board.id);
+    _keyFocus.requestFocus();
   }
 
   Future<void> _manageBoard(Board board) async {
-    final c = AppPalette.of(context);
-    final action = await showModalBottomSheet<String>(
-      context: context,
-      backgroundColor: c.surface,
-      shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
-      ),
-      builder: (context) => SafeArea(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            const SizedBox(height: 8),
-            Container(
-              width: 36,
-              height: 4,
-              decoration: BoxDecoration(
-                color: c.lineStrong,
-                borderRadius: BorderRadius.circular(2),
-              ),
-            ),
-            const SizedBox(height: 10),
-            ListTile(
-              leading: Icon(LucideIcons.pencil, size: 18, color: c.inkSoft),
-              title: Text(
-                _t('改名'),
-                style: TextStyle(color: c.ink, fontSize: 14),
-              ),
-              onTap: () => Navigator.of(context).pop('rename'),
-            ),
-            ListTile(
-              leading: Icon(LucideIcons.palette, size: 18, color: c.inkSoft),
-              title: Text(
-                _t('换底色'),
-                style: TextStyle(color: c.ink, fontSize: 14),
-              ),
-              onTap: () => Navigator.of(context).pop('background'),
-            ),
-            ListTile(
-              leading: Icon(LucideIcons.trash2, size: 18, color: c.danger),
-              title: Text(
-                _t('删除这个区'),
-                style: TextStyle(color: c.danger, fontSize: 14),
-              ),
-              onTap: () => Navigator.of(context).pop('delete'),
-            ),
-            const SizedBox(height: 8),
-          ],
-        ),
-      ),
-    );
+    final action = await showBoardManageSheet(context, board: board);
     if (!mounted || action == null) return;
+    _keyFocus.requestFocus();
     final controller = context.read<AppState>().boards;
     switch (action) {
-      case 'rename':
+      case BoardMenuAction.rename:
         final name = await showBoardNameDialog(
           context,
           title: _t('改名'),
           initial: board.name,
         );
         if (name != null && mounted) controller.renameBoard(board.id, name);
-      case 'background':
+      case BoardMenuAction.background:
         final picked = await _pickBackground();
         if (picked != null && mounted) {
           controller.setBackground(board.id, picked);
         }
-      case 'delete':
+      case BoardMenuAction.arrange:
+        _arrangeBoard(board);
+      case BoardMenuAction.export:
+        await _exportBoard(board);
+      case BoardMenuAction.help:
+        await showBoardHelpSheet(context);
+      case BoardMenuAction.delete:
         final ok = await showConfirm(
           context,
           title: _t('删除这个区'),
@@ -1013,28 +1453,22 @@ class _BoardPageState extends State<BoardPage> with TickerProviderStateMixin {
     };
   }
 
-  BoxDecoration _litCanvas(Color base) {
-    final dark = base.computeLuminance() < 0.23;
-    return BoxDecoration(
-      gradient: RadialGradient(
-        center: const Alignment(-0.72, -0.92),
-        radius: 1.46,
-        colors: [
-          Color.lerp(
-            base,
-            dark ? const Color(0xFFA89B87) : Colors.white,
-            dark ? 0.20 : 0.50,
-          )!,
-          base,
-          Color.lerp(
-            base,
-            dark ? Colors.black : const Color(0xFF302820),
-            dark ? 0.20 : 0.13,
-          )!,
-        ],
-        stops: const [0, 0.55, 1],
-      ),
+  BoxDecoration _litCanvas(Color base) => _boardCanvasDecoration(base);
+
+  Future<void> _exportBoard(Board board) async {
+    final notes = _notesFor(board);
+    if (notes.isEmpty) {
+      showToast(context, _t('白板上还没有卡片'));
+      return;
+    }
+    await _exportBoardFrom(
+      context,
+      board: board,
+      notes: notes,
+      background: _backgroundColor(board.background),
+      paperTexture: context.read<AppState>().settings.paperTexture,
     );
+    if (mounted) _keyFocus.requestFocus();
   }
 
   // ---------------------------------------------------------------------------
@@ -1076,127 +1510,192 @@ class _BoardPageState extends State<BoardPage> with TickerProviderStateMixin {
     final showcaseFrom =
         _removedShowcase?.rect ??
         (showcaseCard == null ? null : _cardScreenRect(showcaseCard));
+    final showcaseTint =
+        _removedShowcase?.tint ?? showcaseCard?.tint ?? 'paper';
     final paperTexture = state.settings.paperTexture;
 
-    return LayoutBuilder(
-      builder: (context, constraints) {
-        // 画布从顶栏下面开始：视口按画布算，缩放、适应屏幕和展区才不会偏。
-        _viewport = Size(
-          constraints.maxWidth,
-          math.max(0, constraints.maxHeight - _zonesBarHeight),
-        );
-        return Stack(
-          children: [
-            Column(
-              children: [
-                BoardZonesBar(
-                  boards: controller.boards,
-                  activeId: board.id,
-                  counts: {
-                    for (final b in controller.boards)
-                      b.id: b.isAll
-                          ? state.activeNotes.length
-                          : state.activeNotes
-                                .where((n) => b.cards.containsKey(n.id))
-                                .length,
-                  },
-                  onSelect: _selectBoard,
-                  onCreate: _createBoard,
-                  onMore: board.isAll ? null : () => _manageBoard(board),
-                  trailing: board.isAll
-                      ? null
-                      : mobile
-                      ? SoftIconButton(
-                          icon: LucideIcons.plus,
-                          tooltip: _t('添加文章'),
-                          active: _panelOpen,
-                          onPressed: () =>
-                              setState(() => _panelOpen = !_panelOpen),
-                        )
-                      : SoftButton(
-                          label: _t('添加文章'),
-                          icon: LucideIcons.plus,
-                          dense: true,
-                          active: _panelOpen,
-                          onPressed: () =>
-                              setState(() => _panelOpen = !_panelOpen),
-                        ),
-                ),
-                Expanded(
-                  child: AnimatedContainer(
-                    duration: MediaQuery.disableAnimationsOf(context)
-                        ? Duration.zero
-                        : Motion.base,
-                    decoration: _litCanvas(_backgroundColor(board.background)),
-                    // 画布里的卡片可以平移到视口之外：不裁剪的话它们会画到
-                    // 顶栏和工具条上面去。
-                    child: ClipRect(child: _canvas(board, byId, paperTexture)),
+    return Focus(
+      focusNode: _keyFocus,
+      autofocus: true,
+      onKeyEvent: _onKey,
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          // 画布从顶栏下面开始：视口按画布算，缩放、适应屏幕和展区才不会偏。
+          _viewport = Size(
+            constraints.maxWidth,
+            math.max(0, constraints.maxHeight - _zonesBarHeight),
+          );
+          final content = controller.contentBounds(
+            board.id,
+            notes.map((n) => n.id),
+          );
+          final viewWorld = Rect.fromLTWH(
+            -_offset.dx / _scale,
+            -_offset.dy / _scale,
+            _viewport.width / _scale,
+            _viewport.height / _scale,
+          );
+          _autoMinimap =
+              content != null &&
+              (content.width * _scale > _viewport.width * 1.05 ||
+                  content.height * _scale > _viewport.height * 1.05);
+          final showMinimap =
+              !mobile && content != null && (_minimapOn ?? _autoMinimap);
+          final minimapCards = <({Rect rect, Color color})>[];
+          final minimapLinks = <(Rect, Rect)>[];
+          if (showMinimap) {
+            for (final note in notes) {
+              final rect = _cardRect(board, note.id);
+              if (rect == null) continue;
+              minimapCards.add((
+                rect: rect,
+                color: boardTintColor(board.cards[note.id]?.tint ?? 'paper'),
+              ));
+            }
+            for (final link in board.links) {
+              final from = _cardRect(board, link.fromId);
+              final to = _cardRect(board, link.toId);
+              if (from != null && to != null) minimapLinks.add((from, to));
+            }
+          }
+          return Stack(
+            children: [
+              Column(
+                children: [
+                  BoardZonesBar(
+                    boards: controller.boards,
+                    activeId: board.id,
+                    counts: {
+                      for (final b in controller.boards)
+                        b.id: b.isAll
+                            ? state.activeNotes.length
+                            : state.activeNotes
+                                  .where((n) => b.cards.containsKey(n.id))
+                                  .length,
+                    },
+                    onSelect: _selectBoard,
+                    onCreate: _createBoard,
+                    onMore: () => _manageBoard(board),
+                    trailing: board.isAll
+                        ? null
+                        : mobile
+                        ? SoftIconButton(
+                            icon: LucideIcons.plus,
+                            tooltip: _t('添加文章'),
+                            active: _panelOpen,
+                            onPressed: () {
+                              setState(() => _panelOpen = !_panelOpen);
+                              if (!_panelOpen) _keyFocus.requestFocus();
+                            },
+                          )
+                        : SoftButton(
+                            label: _t('添加文章'),
+                            icon: LucideIcons.plus,
+                            dense: true,
+                            active: _panelOpen,
+                            onPressed: () =>
+                                setState(() => _panelOpen = !_panelOpen),
+                          ),
                   ),
-                ),
-              ],
-            ),
-            if (notes.isEmpty) _emptyHint(board),
-            Positioned(
-              left: 0,
-              right: 0,
-              bottom: mobile ? 16 : 22,
-              child: Center(
-                child: BoardToolbar(
-                  tool: _tool,
-                  onTool: (tool) => _selectTool(board, tool),
-                  onUndo: _undoLast,
-                  canUndo: _undo.isNotEmpty,
-                  brushColor: _brushColor ?? c.ink,
-                  onBrushColor: (color) => setState(() => _brushColor = color),
-                  brushWidth: _brushWidth,
-                  onBrushWidth: (w) => setState(() => _brushWidth = w),
-                  colors: brushColors,
-                ),
+                  Expanded(
+                    child: AnimatedContainer(
+                      duration: MediaQuery.disableAnimationsOf(context)
+                          ? Duration.zero
+                          : Motion.base,
+                      decoration: _litCanvas(
+                        _backgroundColor(board.background),
+                      ),
+                      // 画布里的卡片可以平移到视口之外：不裁剪的话它们会画到
+                      // 顶栏和工具条上面去。
+                      child: ClipRect(
+                        child: _canvas(board, byId, paperTexture),
+                      ),
+                    ),
+                  ),
+                ],
               ),
-            ),
-            Positioned(
-              right: 16,
-              top: mobile ? 64 : null,
-              bottom: mobile ? null : 24,
-              child: BoardZoomBar(
-                scale: _scale,
-                onZoomIn: () => _zoomBy(1.25),
-                onZoomOut: () => _zoomBy(0.8),
-                onFit: _fitToContent,
-                onReset: _resetZoom,
-              ),
-            ),
-            _linkChip(board),
-            if (_panelOpen && !board.isAll) _libraryPanel(board, state, mobile),
-            if (showcaseNote != null)
+              if (notes.isEmpty) _emptyHint(board),
               Positioned(
-                top: _zonesBarHeight,
                 left: 0,
                 right: 0,
-                bottom: 0,
-                child: BoardShowcase(
-                  note: showcaseNote,
-                  text: showcaseText,
-                  animation: _showcaseC,
-                  from: showcaseFrom ?? _showcaseTarget(),
-                  to: _showcaseTarget(),
-                  paperTexture: paperTexture,
-                  removing: _removedShowcase != null,
-                  onOpen: () => _openNote(showcaseNote.id),
-                  onClose: _closeShowcase,
-                  onRemove: board.isAll || showcaseFrom == null
-                      ? null
-                      : () => _removeShowcaseCard(
-                          board,
-                          showcaseNote,
-                          showcaseText,
-                          showcaseFrom,
-                        ),
+                bottom: mobile ? 16 : 22,
+                child: Center(
+                  child: BoardToolbar(
+                    tool: _tool,
+                    onTool: (tool) => _selectTool(board, tool),
+                    onUndo: _undoEdit,
+                    canUndo: _history.isNotEmpty,
+                    onRedo: _redoEdit,
+                    canRedo: _redoStack.isNotEmpty,
+                    brushColor: _brushColor ?? c.ink,
+                    onBrushColor: (color) =>
+                        setState(() => _brushColor = color),
+                    brushWidth: _brushWidth,
+                    onBrushWidth: (w) => setState(() => _brushWidth = w),
+                    colors: brushColors,
+                  ),
                 ),
               ),
-          ],
-        );
-      },
+              Positioned(
+                right: 16,
+                top: mobile ? 64 : null,
+                bottom: mobile ? null : 24,
+                child: BoardZoomBar(
+                  scale: _scale,
+                  onZoomIn: () => _zoomBy(1.25),
+                  onZoomOut: () => _zoomBy(0.8),
+                  onFit: _fitToContent,
+                  onReset: _resetZoom,
+                  onMinimap: mobile ? null : _toggleMinimap,
+                  minimapActive: showMinimap,
+                ),
+              ),
+              if (showMinimap)
+                Positioned(
+                  left: 16,
+                  bottom: 24,
+                  child: BoardMinimap(
+                    bounds: content.expandToInclude(viewWorld),
+                    cards: minimapCards,
+                    links: minimapLinks,
+                    viewport: viewWorld,
+                    onCenter: _centerOn,
+                  ),
+                ),
+              _linkChip(board),
+              if (_panelOpen && !board.isAll)
+                _libraryPanel(board, state, mobile),
+              if (showcaseNote != null)
+                Positioned(
+                  top: _zonesBarHeight,
+                  left: 0,
+                  right: 0,
+                  bottom: 0,
+                  child: BoardShowcase(
+                    note: showcaseNote,
+                    text: showcaseText,
+                    animation: _showcaseC,
+                    from: showcaseFrom ?? _showcaseTarget(),
+                    to: _showcaseTarget(),
+                    paperTexture: paperTexture,
+                    tint: showcaseTint,
+                    removing: _removedShowcase != null,
+                    onOpen: () => _openNote(showcaseNote.id),
+                    onClose: _closeShowcase,
+                    onRemove: board.isAll || showcaseFrom == null
+                        ? null
+                        : () => _removeShowcaseCard(
+                            board,
+                            showcaseNote,
+                            showcaseText,
+                            showcaseFrom,
+                          ),
+                  ),
+                ),
+            ],
+          );
+        },
+      ),
     );
   }
 
@@ -1290,9 +1789,7 @@ class _BoardPageState extends State<BoardPage> with TickerProviderStateMixin {
             ),
             const SizedBox(height: 8),
             Text(
-              board.isAll
-                  ? _t('写下第一篇，它就会出现在这块白板上。')
-                  : _t('点「添加文章」挑几篇进来，或者把右侧的条目直接拖进来。'),
+              board.isAll ? _t('写下第一篇，它就会出现在这块白板上。') : _t('点「添加文章」挑几篇进来。'),
               textAlign: TextAlign.center,
               style: TextStyle(
                 fontFamily: AppTypography.ui,
@@ -1425,16 +1922,48 @@ class _BoardPageState extends State<BoardPage> with TickerProviderStateMixin {
         }
       }),
       onAdd: () {
-        context.read<AppState>().boards.addNotes(
-          board.id,
-          _panelSelected.toList(),
-        );
+        final controller = context.read<AppState>().boards;
+        final ids = _panelSelected.toList(growable: false);
+        controller.addNotes(board.id, ids);
+        final added = <(String, BoardCard)>[
+          for (final id in ids)
+            if (board.cards[id] case final card?)
+              (
+                id,
+                BoardCard(
+                  noteId: id,
+                  x: card.x,
+                  y: card.y,
+                  z: card.z,
+                  rotation: card.rotation,
+                  tint: card.tint,
+                ),
+              ),
+        ];
+        if (added.isNotEmpty) {
+          _recordEdit(
+            () {
+              for (final (id, _) in added) {
+                controller.removeNote(board.id, id);
+              }
+            },
+            () {
+              for (final (_, card) in added) {
+                controller.restoreCard(board.id, card);
+              }
+            },
+          );
+        }
         setState(() {
           _panelSelected.clear();
           _panelOpen = false;
         });
+        _keyFocus.requestFocus();
       },
-      onClose: () => setState(() => _panelOpen = false),
+      onClose: () {
+        setState(() => _panelOpen = false);
+        _keyFocus.requestFocus();
+      },
     );
     if (mobile) {
       return Positioned(
@@ -1459,6 +1988,11 @@ class _BoardPageState extends State<BoardPage> with TickerProviderStateMixin {
         : const Color(0xFF735E4C);
     final linkAccent = darkCanvas ? const Color(0xFFF0A28B) : c.accent;
     final interactive = _tool == BoardTool.select || _tool == BoardTool.link;
+    final mouseCursor = switch (_tool) {
+      BoardTool.draw || BoardTool.erase => SystemMouseCursors.precise,
+      BoardTool.link => SystemMouseCursors.cell,
+      BoardTool.select => SystemMouseCursors.basic,
+    };
     final world = Rect.fromLTWH(
       -_offset.dx / _scale,
       -_offset.dy / _scale,
@@ -1472,12 +2006,7 @@ class _BoardPageState extends State<BoardPage> with TickerProviderStateMixin {
       final rect = _cardRect(board, entry.key)!;
       if (!world.overlaps(rect)) continue;
       entries.add(
-        _CardEntry(
-          note: note,
-          card: entry.value,
-          rect: rect,
-          order: order,
-        ),
+        _CardEntry(note: note, card: entry.value, rect: rect, order: order),
       );
     }
     entries.sort((a, b) {
@@ -1495,15 +2024,19 @@ class _BoardPageState extends State<BoardPage> with TickerProviderStateMixin {
       Widget card = BoardCardView(
         note: entry.note,
         selected: _linkTarget == id,
-        dragging: _dragId == id,
+        dragging: _dragId == id && _dragArmed,
         linkSource: _linkFrom == id,
         paperTexture: paperTexture,
         darkCanvas: darkCanvas,
+        tint: entry.card.tint,
         onTap: _tool == BoardTool.select ? () => _openShowcase(id) : null,
         onPanStart: interactive ? (d) => _onCardPanStart(board, id, d) : null,
         onPanUpdate: interactive ? (d) => _onCardPanUpdate(board, id, d) : null,
         onPanEnd: interactive ? (_) => _onCardPanEnd(board, id) : null,
         onPanCancel: interactive ? () => _onCardPanCancel(board, id) : null,
+        onMenu: _tool == BoardTool.select
+            ? (global) => _openCardMenu(board, id, global)
+            : null,
       );
       // Keep the card subtree in place so closing the preview cannot replay entry.
       card = FadeTransition(
@@ -1553,108 +2086,127 @@ class _BoardPageState extends State<BoardPage> with TickerProviderStateMixin {
               ? null
               : Border.all(color: c.accent.withValues(alpha: 0.55), width: 2),
         ),
-        child: Listener(
-          key: _canvasKey,
-          onPointerSignal: _onPointerSignal,
-          onPointerDown: _onPointerDown,
-          onPointerMove: _onPointerMove,
-          onPointerUp: _onPointerEnd,
-          onPointerCancel: _onPointerCancel,
-          onPointerPanZoomStart: (_) => _stopView(),
-          onPointerPanZoomEnd: (event) => _viewReleasedAt = event.timeStamp,
-          child: GestureDetector(
-            behavior: HitTestBehavior.opaque,
-            onTapUp: (details) => _onBackgroundTap(details.globalPosition),
-            onScaleStart: _onScaleStart,
-            onScaleUpdate: _onScaleUpdate,
-            onScaleEnd: _onScaleEnd,
-            child: Stack(
-              children: [
-                Positioned.fill(
-                  child: RepaintBoundary(
-                    child: CustomPaint(
-                      painter: _GridPainter(
-                        scale: _scale,
-                        offset: _offset,
-                        color: c.inkMuted,
-                        dark: darkCanvas,
-                      ),
-                    ),
-                  ),
-                ),
-                // 第 2 层：连线。压在卡片下面，线从卡片边缘"长"出来，
-                // 不会横穿卡片上的字。
-                Positioned.fill(
-                  key: const Key('board-links-layer'),
-                  child: RepaintBoundary(
-                    child: CustomPaint(
-                      painter: _LinkPainter(
-                        repaint: _linkTick,
-                        scale: _scale,
-                        offset: _offset,
-                        curves: curves,
-                        entering: _linkAnim,
-                        retiring: _retiringLinks,
-                        highlight: _highlight,
-                        ink: linkInk,
-                        accent: linkAccent,
-                        darkCanvas: darkCanvas,
-                      ),
-                    ),
-                  ),
-                ),
-                // 第 3 层：卡片。
-                Transform(
-                  key: const Key('board-cards-layer'),
-                  transform: Matrix4.translationValues(
-                    _offset.dx,
-                    _offset.dy,
-                    0,
-                  )..scaleByDouble(_scale, _scale, 1, 1),
-                  child: IgnorePointer(
-                    ignoring: !interactive,
-                    child: Stack(clipBehavior: Clip.none, children: cards),
-                  ),
-                ),
-                // 第 4 层：墨迹与正在拖的草稿连线。必须在卡片上面，
-                // 否则在卡片上涂鸦会看不见、连线时线会钻到卡片底下。
-                // 不接收指针事件，卡片的拖动和点击照常穿透过去。
-                Positioned.fill(
-                  key: const Key('board-ink-layer'),
-                  child: IgnorePointer(
+        child: MouseRegion(
+          cursor: mouseCursor,
+          child: Listener(
+            key: _canvasKey,
+            onPointerSignal: _onPointerSignal,
+            onPointerDown: _onPointerDown,
+            onPointerMove: _onPointerMove,
+            onPointerUp: _onPointerEnd,
+            onPointerCancel: _onPointerCancel,
+            onPointerPanZoomStart: (_) => _stopView(),
+            onPointerPanZoomEnd: (event) => _viewReleasedAt = event.timeStamp,
+            child: GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onTapUp: (details) => _onBackgroundTap(details.globalPosition),
+              onScaleStart: _onScaleStart,
+              onScaleUpdate: _onScaleUpdate,
+              onScaleEnd: _onScaleEnd,
+              child: Stack(
+                children: [
+                  Positioned.fill(
                     child: RepaintBoundary(
                       child: CustomPaint(
-                        painter: _InkPainter(
+                        painter: _GridPainter(
                           scale: _scale,
                           offset: _offset,
-                          strokes: board.strokes,
-                          draft: _draft,
+                          color: c.inkMuted,
+                          dark: darkCanvas,
                         ),
                       ),
                     ),
                   ),
-                ),
-                Positioned.fill(
-                  key: const Key('board-link-preview'),
-                  child: IgnorePointer(
+                  // 第 2 层：连线。压在卡片下面，线从卡片边缘"长"出来，
+                  // 不会横穿卡片上的字。
+                  Positioned.fill(
+                    key: const Key('board-links-layer'),
                     child: RepaintBoundary(
                       child: CustomPaint(
-                        painter: _LinkPreviewPainter(
+                        painter: _LinkPainter(
                           repaint: _linkTick,
                           scale: _scale,
                           offset: _offset,
-                          current: () => _draftCurve(board),
-                          snapped: () => _linkTarget != null,
-                          exiting: () => _exitingDraft,
-                          exitProgress: _draftExitC,
-                          committed: () => _draftCommittedLinkId != null,
+                          curves: curves,
+                          entering: _linkAnim,
+                          retiring: _retiringLinks,
+                          highlight: _highlight,
+                          ink: linkInk,
                           accent: linkAccent,
+                          darkCanvas: darkCanvas,
                         ),
                       ),
                     ),
                   ),
-                ),
-              ],
+                  // 第 3 层：卡片。
+                  Transform(
+                    key: const Key('board-cards-layer'),
+                    transform: Matrix4.translationValues(
+                      _offset.dx,
+                      _offset.dy,
+                      0,
+                    )..scaleByDouble(_scale, _scale, 1, 1),
+                    child: IgnorePointer(
+                      ignoring: !interactive,
+                      child: Stack(clipBehavior: Clip.none, children: cards),
+                    ),
+                  ),
+                  // 第 3.5 层：对齐参考线。只在拖动吸附时出现，不接收指针。
+                  Positioned.fill(
+                    key: const Key('board-guides-layer'),
+                    child: IgnorePointer(
+                      child: RepaintBoundary(
+                        child: CustomPaint(
+                          painter: _GuidePainter(
+                            scale: _scale,
+                            offset: _offset,
+                            guides: _guides,
+                            color: c.accent.withValues(alpha: 0.42),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                  // 第 4 层：墨迹与正在拖的草稿连线。必须在卡片上面，
+                  // 否则在卡片上涂鸦会看不见、连线时线会钻到卡片底下。
+                  // 不接收指针事件，卡片的拖动和点击照常穿透过去。
+                  Positioned.fill(
+                    key: const Key('board-ink-layer'),
+                    child: IgnorePointer(
+                      child: RepaintBoundary(
+                        child: CustomPaint(
+                          painter: _InkPainter(
+                            scale: _scale,
+                            offset: _offset,
+                            strokes: board.strokes,
+                            draft: _draft,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                  Positioned.fill(
+                    key: const Key('board-link-preview'),
+                    child: IgnorePointer(
+                      child: RepaintBoundary(
+                        child: CustomPaint(
+                          painter: _LinkPreviewPainter(
+                            repaint: _linkTick,
+                            scale: _scale,
+                            offset: _offset,
+                            current: () => _draftCurve(board),
+                            snapped: () => _linkTarget != null,
+                            exiting: () => _exitingDraft,
+                            exitProgress: _draftExitC,
+                            committed: () => _draftCommittedLinkId != null,
+                            accent: linkAccent,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
             ),
           ),
         ),
@@ -1677,12 +2229,21 @@ class _CardEntry {
   final int order;
 }
 
-class _Undo {
-  _Undo.link(this.id) : isLink = true;
-  _Undo.stroke(this.id) : isLink = false;
+/// 一步可撤销的操作。闭包在记录时已经捕获了需要恢复的旧值。
+class _Edit {
+  const _Edit(this.undo, this.redo);
 
-  final String id;
-  final bool isLink;
+  final void Function() undo;
+  final void Function() redo;
+}
+
+/// 一次橡皮手势里擦掉的东西，松手后合并成一步撤销。
+class _ErasedItem {
+  const _ErasedItem.stroke(this.stroke) : link = null;
+  const _ErasedItem.link(this.link) : stroke = null;
+
+  final BoardStroke? stroke;
+  final BoardLink? link;
 }
 
 /// 白板底纹：跟着缩放和位移走的一层点阵。
@@ -1787,8 +2348,7 @@ const Map<String, String> _en = <String, String>{
   '还没有文章': 'No notes yet',
   '这个世界还是空的': 'This world is empty',
   '写下第一篇，它就会出现在这块白板上。': 'Write the first one and it will appear on this board.',
-  '点「添加文章」挑几篇进来，或者把右侧的条目直接拖进来。':
-      'Use "Add notes" to pick some, or drag items here.',
+  '点「添加文章」挑几篇进来。': 'Use "Add notes" to pick a few.',
   '新建一个区': 'New zone',
   '给这个世界起个名字': 'Name this world',
   '创建': 'Create',
@@ -1799,6 +2359,17 @@ const Map<String, String> _en = <String, String>{
   '宣纸': 'Paper',
   '墨夜': 'Ink night',
   '素白': 'Plain white',
+  '白板上还没有卡片': 'There are no cards on this board yet',
+  '正在排版白板…': 'Laying out the board…',
+  '白板图片 · {name}': 'Board · {name}',
+  '已保存白板图片到 {name}': 'Saved the board image to {name}',
+  '导出图片失败：{e}': 'Could not export the image: {e}',
+  'PNG 图片': 'PNG image',
+  '保存白板图片': 'Save board image',
+  '此记 · {name}': 'ThisNote · {name}',
+  '全部': 'All',
+  '无题': 'Untitled',
+  '添加文章': 'Add notes',
 };
 
 String _t(String zh, [Map<String, Object?>? args]) => tr(zh, args, _en);

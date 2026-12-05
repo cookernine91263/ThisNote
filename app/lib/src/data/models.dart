@@ -621,14 +621,22 @@ class AiSettings {
 
 enum AiRole { user, assistant }
 
-/// AI 对话里的一条消息。用户消息可以带「引用选区」，
-/// 助手消息会把它记在 quoteStart/quoteEnd 上，方便稍后替换回正文。
+/// AI 对话里的一条消息。
+///
+/// [text] 是气泡里显示的内容：用户消息是真正输入的问题（动作类消息为空），
+/// 助手消息是回答。[prompt] 才是实际发给模型的那段话，可能包含引用与
+/// 动作上下文；两者分开，气泡里就不会出现「选中的文字：……我的问题：……」
+/// 这种协议文本。
+///
+/// [quote] / [quoteStart] / [quoteEnd] 记录这次提问引用了正文的哪一段；
+/// 助手消息沿用同一组字段，方便之后替换或插入。
 class AiMessage {
   AiMessage({
     required this.id,
     required this.role,
     required this.text,
     required this.at,
+    this.prompt,
     this.action = '',
     this.quote = '',
     this.quoteStart,
@@ -640,7 +648,13 @@ class AiMessage {
 
   final String id;
   final AiRole role;
+
+  /// 气泡里显示的文字。
   final String text;
+
+  /// 实际发送给模型的内容；为 null 时等同于 [text]。
+  final String? prompt;
+
   final DateTime at;
   final String action;
   final String quote;
@@ -650,10 +664,28 @@ class AiMessage {
   final bool error;
   final bool interrupted;
 
+  /// 旧版聊天把引用和问题拼在 [text] 里，加载时在这里拆开。
+  static (String, String?) _displayAndPrompt(
+    String text,
+    String quote,
+    String? prompt,
+  ) {
+    if (prompt != null) return (text, prompt);
+    if (quote.isEmpty) return (text, null);
+    if (text.trim() == quote.trim()) return ('', text);
+    const marker = '\n我的问题：\n';
+    final index = text.lastIndexOf(marker);
+    if (index >= 0) {
+      return (text.substring(index + marker.length).trim(), text);
+    }
+    return (text, text);
+  }
+
   Map<String, dynamic> toJson() => {
         'id': id,
         'role': role.name,
         'text': text,
+        if (prompt != null) 'prompt': prompt,
         'at': at.toIso8601String(),
         'action': action,
         'quote': quote,
@@ -664,21 +696,33 @@ class AiMessage {
         'interrupted': interrupted,
       };
 
-  factory AiMessage.fromJson(Map<String, dynamic> j) => AiMessage(
-        id: (j['id'] as String?) ?? '',
-        role: (j['role'] as String?) == 'assistant'
-            ? AiRole.assistant
-            : AiRole.user,
-        text: (j['text'] as String?) ?? '',
-        at: DateTime.tryParse(j['at'] as String? ?? '') ?? DateTime.now(),
-        action: (j['action'] as String?) ?? '',
-        quote: (j['quote'] as String?) ?? '',
-        quoteStart: (j['quoteStart'] as num?)?.toInt(),
-        quoteEnd: (j['quoteEnd'] as num?)?.toInt(),
-        revision: (j['revision'] as num?)?.toInt(),
-        error: (j['error'] as bool?) ?? false,
-        interrupted: (j['interrupted'] as bool?) ?? false,
-      );
+  factory AiMessage.fromJson(Map<String, dynamic> j) {
+    final text = (j['text'] as String?) ?? '';
+    final quote = (j['quote'] as String?) ?? '';
+    final action = (j['action'] as String?) ?? '';
+    final role =
+        (j['role'] as String?) == 'assistant' ? AiRole.assistant : AiRole.user;
+    final (display, prompt) = role == AiRole.user
+        ? (action.isNotEmpty
+            // 动作类消息只需要动作名，正文不重复显示；旧对话也照此迁移。
+            ? ('', j['prompt'] as String? ?? text)
+            : _displayAndPrompt(text, quote, j['prompt'] as String?))
+        : (text, null);
+    return AiMessage(
+      id: (j['id'] as String?) ?? '',
+      role: role,
+      text: display,
+      prompt: prompt,
+      at: DateTime.tryParse(j['at'] as String? ?? '') ?? DateTime.now(),
+      action: action,
+      quote: quote,
+      quoteStart: (j['quoteStart'] as num?)?.toInt(),
+      quoteEnd: (j['quoteEnd'] as num?)?.toInt(),
+      revision: (j['revision'] as num?)?.toInt(),
+      error: (j['error'] as bool?) ?? false,
+      interrupted: (j['interrupted'] as bool?) ?? false,
+    );
+  }
 }
 
 /// 一篇笔记对应一段持久的 AI 对话，存放在 `conversations/<noteId>.json`。
@@ -805,8 +849,8 @@ class AppSettings {
     this.pinHash,
     this.pinSalt,
     this.onboardingDone = false,
-    this.lastView = 'today',
-    this.lastListView = 'today',
+    this.lastView = 'all',
+    this.lastListView = 'all',
     this.lastNoteId,
     this.sort = 'updated',
     this.savedColors = const [],
@@ -911,8 +955,8 @@ class AppSettings {
         pinHash: j['pinHash'] as String?,
         pinSalt: j['pinSalt'] as String?,
         onboardingDone: (j['onboardingDone'] as bool?) ?? false,
-        lastView: (j['lastView'] as String?) ?? 'today',
-        lastListView: (j['lastListView'] as String?) ?? 'today',
+        lastView: (j['lastView'] as String?) ?? 'all',
+        lastListView: (j['lastListView'] as String?) ?? 'all',
         lastNoteId: j['lastNoteId'] as String?,
         sort: (j['sort'] as String?) ?? 'updated',
         savedColors: (j['savedColors'] as List?)

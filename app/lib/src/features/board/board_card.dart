@@ -1,7 +1,8 @@
 import 'dart:async';
 
-import 'package:flutter/gestures.dart' show DragStartBehavior;
+import 'package:flutter/gestures.dart' show DragStartBehavior, kPrimaryButton;
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 
 import '../../core/format.dart';
@@ -11,6 +12,7 @@ import '../../core/theme.dart';
 import '../../core/ui.dart';
 import '../../data/board_models.dart';
 import '../../data/models.dart';
+import 'board_tints.dart';
 
 /// 白板上的一张小卡片。
 ///
@@ -25,11 +27,13 @@ class BoardCardView extends StatelessWidget {
     this.linkSource = false,
     this.paperTexture = true,
     this.darkCanvas = false,
+    this.tint = 'paper',
     this.onTap,
     this.onPanStart,
     this.onPanUpdate,
     this.onPanEnd,
     this.onPanCancel,
+    this.onMenu,
   });
 
   final NoteMeta note;
@@ -42,15 +46,22 @@ class BoardCardView extends StatelessWidget {
   final bool paperTexture;
   final bool darkCanvas;
 
+  /// 纸色 id，见 [boardTints]。
+  final String tint;
+
   final VoidCallback? onTap;
   final GestureDragStartCallback? onPanStart;
   final GestureDragUpdateCallback? onPanUpdate;
   final GestureDragEndCallback? onPanEnd;
   final VoidCallback? onPanCancel;
 
+  /// 右键、长按或右上角「⋯」唤起卡片菜单；参数是指针的全局位置。
+  final ValueChanged<Offset>? onMenu;
+
   @override
   Widget build(BuildContext context) {
     final reduceMotion = MediaQuery.disableAnimationsOf(context);
+    final paper = boardTintColor(tint);
     return HoverBuilder(
       cursor: onPanStart != null && onTap == null
           ? SystemMouseCursors.precise
@@ -69,17 +80,46 @@ class BoardCardView extends StatelessWidget {
                 ? Duration.zero
                 : const Duration(milliseconds: 100),
             curve: Motion.enter,
-            builder: (context, glow, child) =>
-                _PaperFace(texture: paperTexture, glow: glow, child: child!),
-            child: GestureDetector(
-              behavior: HitTestBehavior.opaque,
-              dragStartBehavior: DragStartBehavior.down,
-              onTap: onTap,
-              onPanStart: onPanStart,
-              onPanUpdate: onPanUpdate,
-              onPanEnd: onPanEnd,
-              onPanCancel: onPanCancel,
-              child: BoardCardBody(note: note),
+            builder: (context, glow, child) => _PaperFace(
+              texture: paperTexture,
+              tint: paper,
+              glow: glow,
+              child: Stack(
+                fit: StackFit.expand,
+                children: [
+                  ?child,
+                  if (onMenu != null && !dragging)
+                    Positioned(
+                      top: 5,
+                      right: 5,
+                      child: IgnorePointer(
+                        ignoring: !hovered,
+                        child: AnimatedOpacity(
+                          opacity: hovered ? 1 : 0,
+                          duration: reduceMotion ? Duration.zero : Motion.fast,
+                          curve: Motion.enter,
+                          child: _CardMenuButton(onTapDown: onMenu!),
+                        ),
+                      ),
+                    ),
+                ],
+              ),
+            ),
+            child: _CardLongPress(
+              onMenu: onMenu,
+              child: GestureDetector(
+                behavior: HitTestBehavior.opaque,
+                dragStartBehavior: DragStartBehavior.down,
+                onTap: onTap,
+                onPanStart: onPanStart,
+                onPanUpdate: onPanUpdate,
+                onPanEnd: onPanEnd,
+                onPanCancel: onPanCancel,
+                onSecondaryTapDown: onMenu == null
+                    ? null
+                    : (details) => onMenu!(details.globalPosition),
+                child: BoardCardBody(note: note),
+              ),
             ),
           ),
           builder: (context, drag, child) {
@@ -103,6 +143,100 @@ class BoardCardView extends StatelessWidget {
           },
         );
       },
+    );
+  }
+}
+
+/// 长按卡片打开菜单。用原始指针计时，不注册 LongPress 手势识别器，
+/// 免得和拖动手势抢手势竞技场。
+class _CardLongPress extends StatefulWidget {
+  const _CardLongPress({required this.onMenu, required this.child});
+
+  final ValueChanged<Offset>? onMenu;
+  final Widget child;
+
+  @override
+  State<_CardLongPress> createState() => _CardLongPressState();
+}
+
+class _CardLongPressState extends State<_CardLongPress> {
+  Timer? _timer;
+  Offset? _origin;
+
+  void _cancel() {
+    _timer?.cancel();
+    _timer = null;
+    _origin = null;
+  }
+
+  @override
+  void dispose() {
+    _timer?.cancel();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final menu = widget.onMenu;
+    if (menu == null) return widget.child;
+    return Listener(
+      behavior: HitTestBehavior.translucent,
+      onPointerDown: (event) {
+        if (event.buttons != kPrimaryButton) return;
+        _cancel();
+        _origin = event.position;
+        _timer = Timer(const Duration(milliseconds: 520), () {
+          if (!mounted || _origin == null) return;
+          HapticFeedback.mediumImpact();
+          menu(_origin!);
+          _cancel();
+        });
+      },
+      onPointerMove: (event) {
+        final origin = _origin;
+        if (origin == null) return;
+        if ((event.position - origin).distance > 8) _cancel();
+      },
+      onPointerUp: (_) => _cancel(),
+      onPointerCancel: (_) => _cancel(),
+      child: widget.child,
+    );
+  }
+}
+
+/// 悬停时出现在纸角的「⋯」。只在桌面出现，点它打开卡片菜单。
+class _CardMenuButton extends StatelessWidget {
+  const _CardMenuButton({required this.onTapDown});
+
+  final ValueChanged<Offset> onTapDown;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = AppPalette.of(context);
+    return Tooltip(
+      message: _t('卡片操作'),
+      waitDuration: const Duration(milliseconds: 500),
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTapDown: (details) => onTapDown(details.globalPosition),
+        child: Container(
+          width: 22,
+          height: 22,
+          decoration: BoxDecoration(
+            color: c.surface,
+            shape: BoxShape.circle,
+            border: Border.all(color: c.lineStrong),
+            boxShadow: [
+              BoxShadow(
+                color: c.shadow.withValues(alpha: 0.12),
+                blurRadius: 4,
+                offset: const Offset(1, 2),
+              ),
+            ],
+          ),
+          child: Icon(LucideIcons.ellipsis, size: 12, color: c.inkSoft),
+        ),
+      ),
     );
   }
 }
@@ -284,11 +418,17 @@ class _PaperClipper extends CustomClipper<Path> {
 }
 
 class _PaperFace extends StatelessWidget {
-  const _PaperFace({required this.texture, required this.child, this.glow = 0});
+  const _PaperFace({
+    required this.texture,
+    required this.child,
+    this.glow = 0,
+    this.tint = const Color(0xFFFEFEFE),
+  });
 
   final bool texture;
   final double glow;
   final Widget child;
+  final Color tint;
 
   static const _stock = AssetImage('assets/board/white-paper.webp');
 
@@ -296,24 +436,35 @@ class _PaperFace extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final accent = AppPalette.of(context).accent;
+    // 纸纹本身是暖白实色，乘上纸色才看得出米黄 / 竹青；素白不套滤镜，
+    // 免得多一层离屏合成。
+    final grain = Image(
+      image: _stock,
+      fit: BoxFit.cover,
+      filterQuality: FilterQuality.medium,
+      excludeFromSemantics: true,
+    );
     // The notebook keeps dark ink on white paper under either canvas theme.
     return ClipPath(
       clipper: const _PaperClipper(),
       child: CustomPaint(
         foregroundPainter: _PaperEdge(accent, glow),
         child: ColoredBox(
-          color: const Color(0xFFFEFEFE),
+          color: tint,
           child: Stack(
             fit: StackFit.expand,
             children: [
               if (texture)
-                const IgnorePointer(
-                  child: Image(
-                    image: _stock,
-                    fit: BoxFit.cover,
-                    filterQuality: FilterQuality.medium,
-                    excludeFromSemantics: true,
-                  ),
+                IgnorePointer(
+                  child: tint == const Color(0xFFFEFEFE)
+                      ? grain
+                      : ColorFiltered(
+                          colorFilter: ColorFilter.mode(
+                            tint,
+                            BlendMode.multiply,
+                          ),
+                          child: grain,
+                        ),
                 ),
               const IgnorePointer(
                 child: DecoratedBox(
@@ -431,6 +582,34 @@ class _PaperShadow extends CustomPainter {
       old.lift != lift || old.dark != dark;
 }
 
+/// 导出白板时用的静态纸卡：没有悬停、拖动和入场动画，只有纸本身。
+class BoardCardPrint extends StatelessWidget {
+  const BoardCardPrint({
+    super.key,
+    required this.note,
+    this.tint = 'paper',
+    this.paperTexture = true,
+    this.dark = false,
+  });
+
+  final NoteMeta note;
+  final String tint;
+  final bool paperTexture;
+  final bool dark;
+
+  @override
+  Widget build(BuildContext context) {
+    return CustomPaint(
+      painter: _PaperShadow(lift: 0, dark: dark),
+      child: _PaperFace(
+        texture: paperTexture,
+        tint: boardTintColor(tint),
+        child: BoardCardBody(note: note),
+      ),
+    );
+  }
+}
+
 /// 卡片入场：淡入 + 轻微上浮 + 放大，错开时间让一整片卡片依次落位。
 class BoardAppear extends StatefulWidget {
   const BoardAppear({
@@ -528,6 +707,7 @@ class BoardShowcase extends StatelessWidget {
     required this.onClose,
     this.onRemove,
     this.paperTexture = true,
+    this.tint = 'paper',
     this.removing = false,
   });
 
@@ -542,6 +722,7 @@ class BoardShowcase extends StatelessWidget {
   final VoidCallback onClose;
   final VoidCallback? onRemove;
   final bool paperTexture;
+  final String tint;
   final bool removing;
 
   @override
@@ -585,6 +766,7 @@ class BoardShowcase extends StatelessWidget {
                           painter: _PaperShadow(lift: t, dark: c.isDark),
                           child: _PaperFace(
                             texture: paperTexture,
+                            tint: boardTintColor(tint),
                             child: Stack(
                               fit: StackFit.expand,
                               children: [
@@ -813,6 +995,7 @@ class _MetaBit extends StatelessWidget {
 const Map<String, String> _en = <String, String>{
   '再点一次，进入编辑': 'Tap again to edit',
   '移出白板': 'Remove from board',
+  '卡片操作': 'Card actions',
 };
 
 String _t(String zh, [Map<String, Object?>? args]) => tr(zh, args, _en);

@@ -179,8 +179,11 @@ void main() {
       ),
     );
     await tester.pump(const Duration(milliseconds: 500));
-    await tester.tap(find.byTooltip('代码块'));
-    await tester.pump(const Duration(milliseconds: 300));
+    // 代码块收在工具栏的「插入」菜单里。
+    await tester.tap(find.byTooltip('插入'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('代码块'));
+    await tester.pumpAndSettle();
     expect(find.text('代码块'), findsOneWidget);
     await tester.enterText(
       find.byKey(const Key('code-block-input')),

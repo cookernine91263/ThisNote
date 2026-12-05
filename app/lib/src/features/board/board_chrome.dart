@@ -10,7 +10,8 @@ import '../../data/models.dart';
 
 enum BoardTool { select, link, draw, erase }
 
-BoxDecoration _floatingBar(AppPalette c, double radius) {
+/// 白板上的浮层（工具条、缩放条、小地图）共用的纸面。
+BoxDecoration boardFloatingBar(AppPalette c, double radius) {
   return BoxDecoration(
     gradient: LinearGradient(
       begin: Alignment.topLeft,
@@ -124,10 +125,10 @@ class BoardZonesBar extends StatelessWidget {
             const SizedBox(width: 8),
             trailing!,
           ],
-          if (!isAll && onMore != null)
+          if (onMore != null)
             SoftIconButton(
               icon: LucideIcons.ellipsis,
-              tooltip: _t('管理这个区'),
+              tooltip: isAll ? _t('白板菜单') : _t('管理这个区'),
               onPressed: onMore,
             ),
         ],
@@ -221,7 +222,7 @@ class _ZoneChip extends StatelessWidget {
   }
 }
 
-/// 底部工具条：选择 / 连线 / 画笔 / 橡皮 / 撤销。
+/// 底部工具条：选择 / 连线 / 画笔 / 橡皮 / 撤销 / 重做。
 class BoardToolbar extends StatelessWidget {
   const BoardToolbar({
     super.key,
@@ -229,6 +230,8 @@ class BoardToolbar extends StatelessWidget {
     required this.onTool,
     required this.onUndo,
     required this.canUndo,
+    required this.onRedo,
+    required this.canRedo,
     required this.brushColor,
     required this.onBrushColor,
     required this.brushWidth,
@@ -240,6 +243,8 @@ class BoardToolbar extends StatelessWidget {
   final ValueChanged<BoardTool> onTool;
   final VoidCallback onUndo;
   final bool canUndo;
+  final VoidCallback onRedo;
+  final bool canRedo;
   final Color brushColor;
   final ValueChanged<Color> onBrushColor;
   final double brushWidth;
@@ -271,31 +276,31 @@ class BoardToolbar extends StatelessWidget {
         Container(
           height: 46,
           padding: const EdgeInsets.symmetric(horizontal: 6),
-          decoration: _floatingBar(c, 23),
+          decoration: boardFloatingBar(c, 23),
           child: Row(
             mainAxisSize: MainAxisSize.min,
             children: [
               _ToolButton(
                 icon: LucideIcons.mousePointer2,
-                tooltip: _t('选择与移动'),
+                tooltip: _t('选择与移动 (V)'),
                 active: tool == BoardTool.select,
                 onTap: () => onTool(BoardTool.select),
               ),
               _ToolButton(
                 icon: LucideIcons.gitBranch,
-                tooltip: _t('连线：从一张卡片拖到另一张'),
+                tooltip: _t('连线：从一张卡片拖到另一张 (L)'),
                 active: tool == BoardTool.link,
                 onTap: () => onTool(BoardTool.link),
               ),
               _ToolButton(
                 icon: LucideIcons.pencil,
-                tooltip: _t('涂鸦'),
+                tooltip: _t('涂鸦 (P)'),
                 active: tool == BoardTool.draw,
                 onTap: () => onTool(BoardTool.draw),
               ),
               _ToolButton(
                 icon: LucideIcons.eraser,
-                tooltip: _t('橡皮：擦掉笔迹和连线'),
+                tooltip: _t('橡皮：擦掉笔迹和连线 (E)'),
                 active: tool == BoardTool.erase,
                 onTap: () => onTool(BoardTool.erase),
               ),
@@ -311,6 +316,13 @@ class BoardToolbar extends StatelessWidget {
                 active: false,
                 enabled: canUndo,
                 onTap: onUndo,
+              ),
+              _ToolButton(
+                icon: LucideIcons.redo2,
+                tooltip: _t('重做'),
+                active: false,
+                enabled: canRedo,
+                onTap: onRedo,
               ),
             ],
           ),
@@ -398,7 +410,7 @@ class _BrushBar extends StatelessWidget {
     return Container(
       height: 42,
       padding: const EdgeInsets.symmetric(horizontal: 12),
-      decoration: _floatingBar(c, 21),
+      decoration: boardFloatingBar(c, 21),
       child: Row(
         mainAxisSize: MainAxisSize.min,
         children: [
@@ -461,6 +473,8 @@ class BoardZoomBar extends StatelessWidget {
     required this.onZoomOut,
     required this.onFit,
     this.onReset,
+    this.onMinimap,
+    this.minimapActive = false,
   });
 
   final double scale;
@@ -469,13 +483,17 @@ class BoardZoomBar extends StatelessWidget {
   final VoidCallback onFit;
   final VoidCallback? onReset;
 
+  /// 小地图开关；手机上不显示这个入口。
+  final VoidCallback? onMinimap;
+  final bool minimapActive;
+
   @override
   Widget build(BuildContext context) {
     final c = AppPalette.of(context);
     return Container(
       height: 36,
       padding: const EdgeInsets.symmetric(horizontal: 4),
-      decoration: _floatingBar(c, 18),
+      decoration: boardFloatingBar(c, 18),
       child: Row(
         mainAxisSize: MainAxisSize.min,
         children: [
@@ -521,6 +539,22 @@ class BoardZoomBar extends StatelessWidget {
             iconSize: 14,
             onPressed: onFit,
           ),
+          if (onMinimap != null) ...[
+            Container(
+              width: 1,
+              height: 16,
+              margin: const EdgeInsets.symmetric(horizontal: 2),
+              color: c.line,
+            ),
+            SoftIconButton(
+              icon: LucideIcons.map,
+              tooltip: _t('小地图'),
+              size: 28,
+              iconSize: 14,
+              active: minimapActive,
+              onPressed: onMinimap,
+            ),
+          ],
         ],
       ),
     );
@@ -930,11 +964,14 @@ const Map<String, String> _en = <String, String>{
   '白板': 'Board',
   '新区': 'New zone',
   '管理这个区': 'Manage this zone',
-  '选择与移动': 'Select and move',
-  '连线：从一张卡片拖到另一张': 'Connect: drag from one card to another',
-  '涂鸦': 'Draw',
-  '橡皮：擦掉笔迹和连线': 'Eraser: remove strokes and links',
+  '白板菜单': 'Board menu',
+  '选择与移动 (V)': 'Select and move (V)',
+  '连线：从一张卡片拖到另一张 (L)': 'Connect cards (L)',
+  '涂鸦 (P)': 'Draw (P)',
+  '橡皮：擦掉笔迹和连线 (E)': 'Eraser (E)',
   '撤销': 'Undo',
+  '重做': 'Redo',
+  '小地图': 'Minimap',
   '缩小': 'Zoom out',
   '放大': 'Zoom in',
   '适应屏幕': 'Fit to screen',

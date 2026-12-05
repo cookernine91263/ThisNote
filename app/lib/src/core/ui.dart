@@ -531,55 +531,24 @@ class Dot extends StatelessWidget {
   );
 }
 
-/// 空状态的小插画：一圈淡墨 + 一支停顿的笔
+/// 空状态图标：翻开的笔记与钢笔笔尖。
 class InkEmpty extends StatelessWidget {
   const InkEmpty({this.size = 132, super.key});
   final double size;
 
   @override
   Widget build(BuildContext context) {
-    final c = AppPalette.of(context);
-    return SizedBox(
+    final asset = AppPalette.of(context).isDark
+        ? 'assets/illustrations/empty-writing-page-dark.png'
+        : 'assets/illustrations/empty-writing-page-light.png';
+    return Image.asset(
+      asset,
       width: size,
       height: size * 0.78,
-      child: CustomPaint(painter: _InkPainter(c.inkMuted, c.accent)),
+      fit: BoxFit.contain,
+      excludeFromSemantics: true,
     );
   }
-}
-
-class _InkPainter extends CustomPainter {
-  _InkPainter(this.ink, this.accent);
-  final Color ink;
-  final Color accent;
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    final center = Offset(size.width / 2, size.height / 2);
-    final paint = Paint()
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = 1.2
-      ..color = ink.withValues(alpha: 0.35);
-    canvas.drawCircle(center.translate(-8, 0), size.height * 0.33, paint);
-    final wash = Paint()
-      ..color = ink.withValues(alpha: 0.045)
-      ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 10);
-    canvas.drawCircle(center.translate(-8, 0), size.height * 0.3, wash);
-    final pen = Paint()
-      ..color = accent.withValues(alpha: 0.75)
-      ..strokeWidth = 1.6
-      ..strokeCap = StrokeCap.round;
-    final start = center.translate(size.width * 0.22, -size.height * 0.22);
-    canvas.drawLine(
-      start,
-      start.translate(size.width * 0.12, size.height * 0.16),
-      pen,
-    );
-    canvas.drawCircle(start, 2.1, pen..style = PaintingStyle.fill);
-  }
-
-  @override
-  bool shouldRepaint(covariant _InkPainter old) =>
-      old.ink != ink || old.accent != accent;
 }
 
 /// 全局唯一的轻提示。

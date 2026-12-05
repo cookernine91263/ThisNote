@@ -49,8 +49,36 @@ void main() {
     expect(tooltips, contains('段落样式'));
     expect(tooltips, contains('对齐方式'));
     expect(tooltips, contains('列表'));
+    expect(tooltips, contains('插入'));
+    expect(tooltips, contains('更多格式'));
     // 不能有空的 tooltip：那就等于没有提示。
     expect(tooltips.every((e) => (e ?? '').isNotEmpty), isTrue);
+
+    // 收进「插入」的工具仍然能从菜单里找到。
+    await tester.tap(find.byTooltip('插入'));
+    await tester.pumpAndSettle();
+    for (final label in [
+      '代码块',
+      '表格',
+      '链接',
+      '图片',
+      '手写批注',
+      '粘贴图片',
+      '分隔线',
+    ]) {
+      expect(find.text(label), findsOneWidget);
+    }
+    Navigator.of(tester.element(find.text('表格'))).pop();
+    await tester.pumpAndSettle();
+
+    // 花字不常用，和低频格式一起收在「更多」里。
+    await tester.tap(find.byTooltip('更多格式'));
+    await tester.pumpAndSettle();
+    for (final label in ['删除线', '变细', '引用', '花字', '清除格式']) {
+      expect(find.text(label), findsOneWidget);
+    }
+    // AI 保留在栏面，作为强调按钮。
+    expect(find.byTooltip('AI 助手 · 润色 / 续写 / 起标题'), findsOneWidget);
 
     state.dispose();
   });

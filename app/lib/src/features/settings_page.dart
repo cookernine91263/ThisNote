@@ -981,6 +981,11 @@ class SettingsPage extends StatelessWidget {
       ('$modifier + U', _t('下划线')),
       ('$modifier + Shift + V', _t('粘贴为纯文本')),
       ('$modifier + Shift + F', _t('专注模式')),
+      ('$modifier + Z', _t('撤销（白板也适用）')),
+      ('$modifier + Shift + Z', _t('重做')),
+      ('V / L / P / E', _t('白板：选择 / 连线 / 画笔 / 橡皮')),
+      ('Delete', _t('删除选中的连线')),
+      ('+ / - / 0', _t('白板缩放 / 适应屏幕')),
       ('$modifier + ,', _t('设置')),
     ];
     showDialog<void>(
@@ -1543,7 +1548,7 @@ class _AiCardState extends State<_AiCard> {
       children: [
         _SettingSwitch(
           label: _t('启用 AI 功能'),
-          description: _t('支持 OpenAI 兼容接口；只在点击润色/续写时发送选中的文字。'),
+          description: _t('支持 OpenAI 兼容接口；改写类动作只发送选中文字，续写、标题和提纲会发送当前正文。'),
           value: ai.enabled,
           onChanged: (v) => widget.state.updateSettings((s) => s.aiSettings.enabled = v),
         ),
@@ -2179,11 +2184,16 @@ const Map<String, String> _en = <String, String>{
   '下划线': 'Underline',
   '粘贴为纯文本': 'Paste as plain text',
   '专注模式': 'Focus mode',
+  '撤销（白板也适用）': 'Undo (also on the board)',
+  '重做': 'Redo',
+  '白板：选择 / 连线 / 画笔 / 橡皮': 'Board: select / link / draw / erase',
+  '删除选中的连线': 'Delete the selected link',
+  '白板缩放 / 适应屏幕': 'Board zoom / fit',
   'AI 助手': 'AI assistant',
   '可选 · 使用你自己的 API Key': 'Optional · Use your own API key',
   '启用 AI 功能': 'Enable AI features',
-  '支持 OpenAI 兼容接口；只在点击润色/续写时发送选中的文字。':
-      'Works with OpenAI-compatible APIs; only the text you select is sent, when you tap Polish or Continue.',
+  '支持 OpenAI 兼容接口；改写类动作只发送选中文字，续写、标题和提纲会发送当前正文。':
+      'Works with OpenAI-compatible APIs. Rewrite actions send only the selection; Continue, Title and Outline send the current note.',
   '接口地址': 'Endpoint',
   '模型': 'Model',
   '思考强度': 'Thinking level',

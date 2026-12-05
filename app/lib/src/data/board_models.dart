@@ -12,6 +12,7 @@ class BoardCard {
     required this.y,
     this.rotation = 0,
     this.z = 0,
+    this.tint = 'paper',
   });
 
   final String noteId;
@@ -24,6 +25,10 @@ class BoardCard {
   /// 叠放次序，大的在上。
   int z;
 
+  /// 纸色：'paper' 素白 / 'cream' 米黄 / 'sage' 竹青 / 'rose' 藕荷 /
+  /// 'blue' 黛蓝。只影响纸面底色，字始终是墨色。
+  String tint;
+
   Rect get rect =>
       Rect.fromLTWH(x, y, kBoardCardWidth, kBoardCardHeight);
 
@@ -33,6 +38,7 @@ class BoardCard {
         'y': double.parse(y.toStringAsFixed(2)),
         'r': double.parse(rotation.toStringAsFixed(3)),
         'z': z,
+        if (tint != 'paper') 'tint': tint,
       };
 
   factory BoardCard.fromJson(Map<String, dynamic> j) => BoardCard(
@@ -41,6 +47,7 @@ class BoardCard {
         y: ((j['y'] as num?) ?? 0).toDouble(),
         rotation: ((j['r'] as num?) ?? 0).toDouble(),
         z: (j['z'] as num?)?.toInt() ?? 0,
+        tint: (j['tint'] as String?) ?? 'paper',
       );
 }
 

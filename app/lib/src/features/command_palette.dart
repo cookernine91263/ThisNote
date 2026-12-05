@@ -39,12 +39,13 @@ const Map<String, String> _en = <String, String>{
   '新建日记': 'New diary',
   '新建随笔': 'New note',
   '新建作文': 'New essay',
-  '前往今日': 'Go to today',
   '全部笔记': 'All notes',
   '日历': 'Calendar',
   '标签': 'Tags',
   '回收站': 'Trash',
   '删除的文字会保留在这里': 'Deleted words stay here',
+  '打开白板': 'Open board',
+  '卡片、连线与涂鸦': 'Cards, links and ink',
   '写作统计': 'Writing stats',
   '设置': 'Settings',
   '查找': 'Find',
@@ -239,13 +240,6 @@ class _CommandDialogState extends State<_CommandDialog> {
         action: () => state.createNote(kind: NoteKind.essay),
       ),
       _Command(
-        icon: LucideIcons.sun,
-        label: _t('前往今日'),
-        group: _t('前往'),
-        hint: _t('今天写下的文字'),
-        action: () => state.setView('today'),
-      ),
-      _Command(
         icon: LucideIcons.library,
         label: _t('全部笔记'),
         group: _t('前往'),
@@ -272,6 +266,17 @@ class _CommandDialogState extends State<_CommandDialog> {
         group: _t('前往'),
         hint: _t('删除的文字会保留在这里'),
         action: () => state.setView('trash'),
+      ),
+      _Command(
+        icon: LucideIcons.layoutGrid,
+        label: _t('打开白板'),
+        group: _t('前往'),
+        hint: _t('卡片、连线与涂鸦'),
+        action: () async {
+          final closed = await state.closeEditor();
+          if (!closed) return;
+          state.setView('board');
+        },
       ),
       _Command(
         icon: LucideIcons.chartNoAxesColumn,

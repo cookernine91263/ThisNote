@@ -110,7 +110,7 @@ class AppState extends ChangeNotifier {
   /// 桌面分屏的第二个编辑会话。
   Note? secondaryNote;
   EditorSession? secondarySession;
-  String view = 'today';
+  String view = 'all';
   String? tagFilter;
   DateTime? selectedDay;
   String query = '';
@@ -137,28 +137,35 @@ class AppState extends ChangeNotifier {
   Timer? _activityTimer;
   Timer? _libraryTimer;
   Timer? _settingsTimer;
+  Future<void>? _settingsWrite;
+  Future<bool>? _windowSave;
+  Future<bool>? _appClose;
 
   bool _disposed = false;
 
   Future<void> init() async {
     startupError = null;
     await store.init();
-    settings = await store.loadSettings();
-    await _loadSecrets();
-    I18n.lang = AppLang.fromCode(settings.language);
-    notes = await store.loadLibrary();
-    folders = await store.loadFolders();
-    activity = await store.loadActivity();
-    userTemplates = await store.loadTemplates();
-    await boards.load();
-    await store.seedIfEmpty(notes);
-    await _prepareIndex();
-    await _prepareRecovery();
+    await Future.wait<void>([
+      store.loadSettings().then((loaded) async {
+        settings = loaded;
+        await _loadSecrets();
+        I18n.lang = AppLang.fromCode(settings.language);
+      }),
+      store.loadLibrary().then((loaded) async {
+        notes = loaded;
+        await store.seedIfEmpty(notes);
+        await Future.wait([_prepareIndex(), _prepareRecovery()]);
+      }),
+      store.loadFolders().then<void>((loaded) => folders = loaded),
+      store.loadActivity().then<void>((loaded) => activity = loaded),
+      store.loadTemplates().then<void>((loaded) => userTemplates = loaded),
+      boards.load(),
+    ]);
     _touchData();
     // 用户字体只影响个别笔记，没必要挡住首帧；注册完再通知一次即可。
     unawaited(_loadCustomFonts().then((_) => _notify()));
     const listViews = {
-      'today',
       'all',
       'time',
       'favorites',
@@ -167,13 +174,12 @@ class AppState extends ChangeNotifier {
       'search',
     };
     if (!listViews.contains(settings.lastListView)) {
-      settings.lastListView = 'today';
+      settings.lastListView = 'all';
     }
     view = settings.lastView;
     // 回收站和搜索只是临时视图：重启后回到上次的列表，避免一开机就停在回收站。
     if (view == 'trash' || view == 'search') view = settings.lastListView;
     if (!const [
-      'today',
       'all',
       'time',
       'favorites',
@@ -184,7 +190,7 @@ class AppState extends ChangeNotifier {
       'search',
       'board',
     ].contains(view)) {
-      view = 'today';
+      view = 'all';
     }
     sort = settings.sort;
     locked = settings.lockEnabled && (settings.pinHash?.isNotEmpty ?? false);
@@ -223,7 +229,18 @@ class AppState extends ChangeNotifier {
     }
   }
 
-  Future<void> _persistSettings() async {
+  Future<void> _persistSettings() {
+    final previous = _settingsWrite ?? Future<void>.value();
+    final write = previous
+        .catchError((Object _) {})
+        .then((_) => _writeSettings());
+    _settingsWrite = write;
+    return write.whenComplete(() {
+      if (identical(_settingsWrite, write)) _settingsWrite = null;
+    });
+  }
+
+  Future<void> _writeSettings() async {
     if (_secretsExternal) {
       if (settings.aiSettings.apiKey.isEmpty) {
         await secrets.delete('ai_api_key');
@@ -427,11 +444,12 @@ class AppState extends ChangeNotifier {
   }
 
   List<NoteMeta> get visibleNotes {
-    final today = view == 'today' || (view == 'calendar' && selectedDay == null)
+    // 日历停在「今天」时，跨过零点也要让列表刷新。
+    final midnight = view == 'calendar' && selectedDay == null
         ? dayKey(DateTime.now())
         : null;
     final key = (view, tagFilter, folderFilter, _filterQuery, sort, selectedDay,
-      today, _dataRevision, _foldersRevision,
+      midnight, _dataRevision, _foldersRevision,
       _filterQuery.isEmpty ? null : searchRevision);
     if (key == _visibleKey) return _visibleCache;
     if (view == 'search') {
@@ -453,11 +471,6 @@ class AppState extends ChangeNotifier {
     switch (view) {
       case 'trash':
         list = trashedNotes;
-        break;
-      case 'today':
-        list = activeNotes.where(
-          (n) => n.day == today || dayKey(n.updatedAt) == today,
-        );
         break;
       case 'time':
         list = activeNotes;
@@ -647,7 +660,6 @@ class AppState extends ChangeNotifier {
 
   void setView(String v) {
     const listViews = {
-      'today',
       'all',
       'time',
       'favorites',
@@ -665,7 +677,6 @@ class AppState extends ChangeNotifier {
     view = v;
     tagFilter = null;
     folderFilter = null;
-    if (v == 'today') selectedDay = null;
     if (v != 'search') {
       // query 和 _filterQuery 必须一起清：只清前者会让列表继续按旧
       // 关键词过滤，但搜索框已经消失。
@@ -1404,7 +1415,7 @@ class AppState extends ChangeNotifier {
     bool autofocus = true,
     bool force = false,
   }) async {
-    if (_restoringBackup || _disposed) return;
+    if (_restoringBackup || _appClose != null || _disposed) return;
     final request = ++_primaryOpenRequest;
     if (current?.id == id) return;
     final loaded = await store.loadNote(id);
@@ -1497,14 +1508,33 @@ class AppState extends ChangeNotifier {
     editor.dispose();
   }
 
-  Future<bool> closeApp() async {
+  Future<bool> closeApp() => _appClose ??= _closeApp().whenComplete(() {
+    _appClose = null;
+  });
+
+  Future<bool> _closeApp() async {
     if (_restoringBackup) return false;
     ++_primaryOpenRequest;
     ++_secondaryOpenRequest;
-    if (!await saveNow()) return false;
+    if (!await _saveForWindow()) return false;
     await persistSettingsNow();
-    await store.flushWrites();
-    if (!await saveNow(strict: true)) return false;
+    while (true) {
+      await _settingsWrite;
+      await store.flushWrites();
+      // A draft or board can change while settings and other writes drain.
+      if (_settingsTimer?.isActive == true) {
+        await persistSettingsNow();
+        continue;
+      }
+      if (_settingsWrite != null) continue;
+      if (!_editors.any((editor) => editor._hasPendingSave) &&
+          _libraryTimer == null &&
+          _activityTimer == null &&
+          !boards.hasPendingWrites) {
+        break;
+      }
+      if (!await _saveForWindow()) return false;
+    }
     for (final editor in _editors.toList()) {
       _detachEditor(editor);
     }
@@ -1513,7 +1543,7 @@ class AppState extends ChangeNotifier {
   }
 
   Future<void> openSecondaryNote(String id) async {
-    if (_restoringBackup || _disposed) return;
+    if (_restoringBackup || _appClose != null || _disposed) return;
     final request = ++_secondaryOpenRequest;
     if (id == current?.id || id == secondaryNote?.id) return;
     final note = await store.loadNote(id);
@@ -2282,9 +2312,26 @@ String _expandTemplateText(String input) {
   Future<bool> saveNow({bool strict = false}) async {
     final results = await Future.wait(_editors.map((editor) => editor.flush()));
     if (results.contains(false)) return false;
-    await _flushLibrary(strict: strict);
-    await persistActivity();
-    return boards.flush();
+    var boardsSaved = false;
+    await Future.wait<void>([
+      _flushLibrary(strict: strict),
+      persistActivity(),
+      boards.flush().then<void>((saved) => boardsSaved = saved),
+    ]);
+    return boardsSaved;
+  }
+
+  Future<bool> _saveForWindow() => _windowSave ??= saveNow(strict: true)
+      .whenComplete(() {
+        _windowSave = null;
+      });
+
+  Future<void> saveOnDeactivate() async {
+    try {
+      await (_appClose ?? _saveForWindow());
+    } catch (_) {
+      // An explicit save or close can retry a failed background write.
+    }
   }
 
   bool _restoringBackup = false;
@@ -2702,6 +2749,7 @@ class EditorSession extends ChangeNotifier {
   bool _savingStopped = false;
   String? saveError;
   bool get dirty => _savedRevision != _editRevision;
+  bool get _hasPendingSave => dirty || _saving != null || _snapshotPending;
   set dirty(bool value) {
     if (value) {
       _editRevision++;

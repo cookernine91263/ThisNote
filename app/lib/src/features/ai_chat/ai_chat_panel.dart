@@ -20,20 +20,21 @@ const Map<String, String> _en = <String, String>{
   '清空': 'Clear',
   '聊天': 'Chat',
   '有什么想一起写的？': 'What shall we write together?',
-  '可以让我润色、续写，或者直接聊聊你的想法。':
-      'Ask me to polish, continue, or just talk through an idea.',
+  '可以让我润色、续写，或者直接聊聊你的想法。选中文字后提问会自动引用。':
+      'Ask me to polish, continue, or just talk through an idea. Anything selected is quoted automatically.',
   '和 AI 说点什么…': 'Ask the AI something…',
   '发送': 'Send',
   '停止': 'Stop',
   '正在思考…': 'Thinking…',
   '插入': 'Insert',
-  '替换选中': 'Replace selection',
+  '替换引用': 'Replace quote',
   '用作标题': 'Use as title',
   '复制': 'Copy',
   '已插入纸上': 'Inserted into the note',
-  '已替换选中': 'Replaced the selection',
+  '已替换引用': 'Replaced the quoted text',
   '已复制': 'Copied',
-  '引用已变更，请选择插入': 'The quote changed. Choose Insert to use the result.',
+  '引用的原文已改动，无法替换。可以改用「插入」。':
+      'The quoted text has changed and cannot be replaced. Use Insert instead.',
   '标题已更新': 'Title updated',
   '再试一次': 'Retry',
   '重试': 'Retry',
@@ -42,9 +43,22 @@ const Map<String, String> _en = <String, String>{
   '可选': 'Optional',
   '先选中一段文字': 'Select some text first',
   '先写一点内容': 'Write something first',
+  '引用选中文字': 'Quoting selection',
+  '引用 · {n} 字': 'Quote · {n} chars',
+  '取消引用': 'Remove quote',
+  '基于整篇正文': 'Uses the whole note',
+  '全文': 'Whole note',
 };
 
 String _t(String zh, [Map<String, Object?>? args]) => tr(zh, args, _en);
+
+AiAction? _actionOf(String name) {
+  if (name.isEmpty) return null;
+  for (final action in AiAction.values) {
+    if (action.name == name) return action;
+  }
+  return null;
+}
 
 Future<void> openAiChat(
   BuildContext context,
@@ -105,6 +119,9 @@ class _AiChatPanelState extends State<AiChatPanel> {
   bool _followScheduled = false;
   bool _jumpToLatest = false;
 
+  /// 用户手动取消的引用。选区一变，这个值就对不上了，引用条会重新出现。
+  String _dismissedQuoteKey = '';
+
   @override
   void initState() {
     super.initState();
@@ -122,7 +139,8 @@ class _AiChatPanelState extends State<AiChatPanel> {
 
   void _follow() {
     final position = _scroll.hasClients ? _scroll.position : null;
-    if (_followScheduled || (!_jumpToLatest && (position?.extentAfter ?? 0) > 32)) {
+    if (_followScheduled ||
+        (!_jumpToLatest && (position?.extentAfter ?? 0) > 32)) {
       return;
     }
     final oldOffset = position?.pixels;
@@ -140,45 +158,64 @@ class _AiChatPanelState extends State<AiChatPanel> {
     });
   }
 
+  TextSelection get _selection => widget.session.controller.selection;
+
   String _selectedText() {
-    final session = widget.session;
-    final selection = session.controller.selection;
+    final selection = _selection;
     if (selection.isCollapsed || selection.start >= selection.end) return '';
-    return deltaPlainText(
-      session.controller.document
-          .toDelta()
-          .slice(selection.start, selection.end - selection.start),
-    );
+    final document = widget.session.controller.document;
+    final total = document.length;
+    final start = selection.start.clamp(0, total);
+    final end = selection.end.clamp(start, total);
+    if (end <= start) return '';
+    return deltaPlainText(document.toDelta().slice(start, end - start));
+  }
+
+  /// 选区内容也放进 key，选中文字被改过时引用会重新出现。
+  String _quoteKey(TextSelection selection) =>
+      '${selection.start}:${selection.end}:${_selectedText().length}';
+
+  /// 当前真正会随消息一起发送的引用；用户点过 × 的选区返回空。
+  String _activeQuote() {
+    final selection = _selection;
+    final text = _selectedText();
+    if (selection.isCollapsed || text.trim().isEmpty) return '';
+    if (_dismissedQuoteKey == _quoteKey(selection)) return '';
+    return text;
+  }
+
+  void _dismissQuote() {
+    setState(() => _dismissedQuoteKey = _quoteKey(_selection));
   }
 
   Future<void> _runAction(AiAction action) async {
     final session = widget.session;
     final chat = session.aiChat;
     if (chat.busy) return;
+    final selection = session.controller.selection;
     final selected = _selectedText();
+    final hasSelection = !selection.isCollapsed && selected.trim().isNotEmpty;
     final whole = session.plainText.length > 6000
         ? session.plainText.substring(0, 6000)
         : session.plainText;
-    if (action.needsSelection && selected.trim().isEmpty) {
-      showToast(
-        context,
-        _t('先选中一段文字'),
-        icon: LucideIcons.textCursor,
-      );
+    if (action.needsSelection && !hasSelection) {
+      showToast(context, _t('先选中一段文字'), icon: LucideIcons.textCursor);
       return;
     }
-    if (!action.needsSelection && whole.trim().isEmpty) {
+    final source = action.needsSelection ? selected : whole;
+    if (source.trim().isEmpty) {
       showToast(context, _t('先写一点内容'));
       return;
     }
-    final prompt = action.needsSelection ? selected : whole;
     await chat.send(
-      prompt: prompt,
+      prompt: source,
+      // 动作类消息只在气泡里显示动作名，不把整篇正文或选中文字再贴一遍。
+      display: '',
       action: action.name,
       system: action.systemPrompt,
-      quote: selected,
-      quoteStart: action.needsSelection ? session.controller.selection.start : null,
-      quoteEnd: action.needsSelection ? session.controller.selection.end : null,
+      quote: action.needsSelection ? selected : '',
+      quoteStart: action.needsSelection ? selection.start : null,
+      quoteEnd: action.needsSelection ? selection.end : null,
       revision: session.revision,
       onAccepted: () => _jumpToLatest = true,
     );
@@ -189,17 +226,16 @@ class _AiChatPanelState extends State<AiChatPanel> {
     final text = draft.trim();
     final session = widget.session;
     if (text.isEmpty || session.aiChat.busy) return;
-    final selected = _selectedText();
     final selection = session.controller.selection;
-    final prompt = selected.trim().isEmpty
-        ? text
-        : '选中的文字：\n$selected\n\n我的问题：\n$text';
+    final quote = _activeQuote();
+    final prompt = quote.isEmpty ? text : '选中的文字：\n$quote\n\n我的问题：\n$text';
     await session.aiChat.send(
       prompt: prompt,
+      display: text,
       system: AiChatController.defaultSystem,
-      quote: selected,
-      quoteStart: selection.isCollapsed ? null : selection.start,
-      quoteEnd: selection.isCollapsed ? null : selection.end,
+      quote: quote,
+      quoteStart: quote.isEmpty ? null : selection.start,
+      quoteEnd: quote.isEmpty ? null : selection.end,
       revision: session.revision,
       onAccepted: () {
         if (!mounted || !identical(widget.session, session)) return;
@@ -227,15 +263,82 @@ class _AiChatPanelState extends State<AiChatPanel> {
     showToast(context, _t('已复制'));
   }
 
-  void _apply(AiMessage message, {required bool replace, bool asTitle = false}) {
+  /// 只有改写类动作才提供「替换引用」。
+  ///
+  /// 自由对话里用户可能只是问「这段怎么改」，回答是一段解释，
+  /// 把它直接替换进正文既莫名其妙又危险。
+  bool _canReplace(AiMessage message) {
+    if (message.quote.trim().isEmpty ||
+        message.quoteStart == null ||
+        message.quoteEnd == null) {
+      return false;
+    }
+    return switch (_actionOf(message.action)) {
+      AiAction.polish ||
+      AiAction.expand ||
+      AiAction.shorten ||
+      AiAction.translateEn ||
+      AiAction.translateJa =>
+        true,
+      _ => false,
+    };
+  }
+
+  /// 找出引用现在落在正文的什么位置。
+  ///
+  /// 优先用发送时记下的偏移；正文在别处被编辑过时，偏移会失效，
+  /// 这时在全文里找同一段文字，选离原位置最近的一处，避免只能干瞪眼。
+  (int, int)? _locateQuote(AiMessage message, String plain) {
+    final quote = message.quote;
+    if (quote.isEmpty) return null;
+    final start = message.quoteStart;
+    final end = message.quoteEnd;
+    if (start != null &&
+        end != null &&
+        start >= 0 &&
+        end <= plain.length &&
+        end - start == quote.length &&
+        plain.substring(start, end) == quote) {
+      return (start, end);
+    }
+    final matches = <int>[];
+    var from = 0;
+    while (matches.length < 200) {
+      final index = plain.indexOf(quote, from);
+      if (index < 0) break;
+      matches.add(index);
+      from = index + quote.length;
+    }
+    if (matches.isEmpty) return null;
+    var best = matches.first;
+    if (start != null) {
+      var distance = (best - start).abs();
+      for (final candidate in matches.skip(1)) {
+        final d = (candidate - start).abs();
+        if (d < distance) {
+          best = candidate;
+          distance = d;
+        }
+      }
+    }
+    return (best, best + quote.length);
+  }
+
+  void _apply(
+    AiMessage message, {
+    required bool replace,
+    bool asTitle = false,
+  }) {
     final session = widget.session;
     final controller = session.controller;
     final text = message.text.trim();
     if (text.isEmpty) return;
 
     if (asTitle && message.action == AiAction.title.name) {
-      session.titleController.text =
-          text.replaceAll(RegExp(r'^["「『]|["」』]$'), '');
+      session.titleController.text = text.replaceAll(
+        RegExp(r'^["「『]|["」』]$'),
+        '',
+      );
       session.scheduleSave(immediate: true);
       showToast(context, _t('标题已更新'), icon: LucideIcons.heading1);
       return;
@@ -244,14 +347,22 @@ class _AiChatPanelState extends State<AiChatPanel> {
     final document = controller.document;
     final limit = document.length - 1;
     final selection = controller.selection;
-    final cursor = selection.isValid ? selection.extentOffset.clamp(0, limit) : limit;
-    final start = replace ? message.quoteStart : cursor;
-    final end = replace ? message.quoteEnd : cursor;
-    if (start == null || end == null || start < 0 || end > limit ||
-        (replace && (end <= start || message.quote.isEmpty ||
-            deltaPlainText(document.toDelta().slice(start, end - start)) != message.quote))) {
-      showToast(context, _t('引用已变更，请选择插入'));
-      return;
+    final cursor =
+        selection.isValid ? selection.extentOffset.clamp(0, limit) : limit;
+    var start = cursor;
+    var end = cursor;
+    if (replace) {
+      final range = _locateQuote(message, document.toPlainText());
+      if (range == null) {
+        showToast(
+          context,
+          _t('引用的原文已改动，无法替换。可以改用「插入」。'),
+          icon: LucideIcons.alertCircle,
+        );
+        return;
+      }
+      start = range.$1;
+      end = range.$2;
     }
     controller.replaceText(
       start,
@@ -260,9 +371,12 @@ class _AiChatPanelState extends State<AiChatPanel> {
       TextSelection.collapsed(offset: start + text.length),
     );
     session.scheduleSave(immediate: true);
+    // 桌面停靠面板写入后把焦点还给正文；手机上正文在底部弹层后面，
+    // 抢焦点只会把键盘叫到弹层底下。
+    if (widget.docked) session.editorFocus.requestFocus();
     showToast(
       context,
-      replace ? _t('已替换选中') : _t('已插入纸上'),
+      replace ? _t('已替换引用') : _t('已插入纸上'),
       icon: LucideIcons.sparkles,
     );
   }
@@ -326,21 +440,28 @@ class _AiChatPanelState extends State<AiChatPanel> {
           Divider(height: 1, color: c.line),
           SizedBox(
             height: 42,
-            child: ListView(
-              scrollDirection: Axis.horizontal,
-              padding: const EdgeInsets.fromLTRB(12, 6, 12, 6),
-              children: [
-                for (final action in AiAction.values)
-                  Padding(
-                    padding: const EdgeInsets.only(right: 6),
-                    child: _ActionChip(
-                      icon: action.icon,
-                      label: _t(action.label),
-                      enabled: !chat.busy,
-                      onTap: () => _runAction(action),
-                    ),
-                  ),
-              ],
+            child: AnimatedBuilder(
+              animation: widget.session,
+              builder: (context, _) {
+                final hasSelection = _selectedText().trim().isNotEmpty;
+                return ListView(
+                  scrollDirection: Axis.horizontal,
+                  padding: const EdgeInsets.fromLTRB(12, 6, 12, 6),
+                  children: [
+                    for (final action in AiAction.values)
+                      Padding(
+                        padding: const EdgeInsets.only(right: 6),
+                        child: _ActionChip(
+                          icon: action.icon,
+                          label: _t(action.label),
+                          enabled: !chat.busy,
+                          dimmed: !hasSelection && action.needsSelection,
+                          onTap: () => _runAction(action),
+                        ),
+                      ),
+                  ],
+                );
+              },
             ),
           ),
           Divider(height: 1, color: c.line),
@@ -371,6 +492,8 @@ class _AiChatPanelState extends State<AiChatPanel> {
                     return _Bubble(
                       role: message.role,
                       text: message.text,
+                      quote: message.quote,
+                      action: message.action,
                       error: message.error,
                       interrupted: message.interrupted,
                       onRetry: message.error ? chat.retryLast : null,
@@ -378,8 +501,7 @@ class _AiChatPanelState extends State<AiChatPanel> {
                               !message.error &&
                               !message.interrupted
                           ? _MessageActions(
-                              showReplace: message.quoteStart != null &&
-                                  message.quoteEnd != null,
+                              showReplace: _canReplace(message),
                               onReplace: () => _apply(message, replace: true),
                               onInsert: () => _apply(message, replace: false),
                               onCopy: () => _copy(message),
@@ -406,65 +528,83 @@ class _AiChatPanelState extends State<AiChatPanel> {
               10,
               8 + MediaQuery.viewInsetsOf(context).bottom,
             ),
-            child: Row(
-              crossAxisAlignment: CrossAxisAlignment.end,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
               children: [
-                Expanded(
-                  child: Container(
-                    constraints: const BoxConstraints(maxHeight: 112),
-                    padding: const EdgeInsets.symmetric(horizontal: 10),
-                    decoration: BoxDecoration(
-                      color: c.paper,
-                      borderRadius: BorderRadius.circular(10),
-                      border: Border.all(color: c.line),
-                    ),
-                    child: TextField(
-                      controller: _composer,
-                      focusNode: _composerFocus,
-                      minLines: 1,
-                      maxLines: 4,
-                      textInputAction: TextInputAction.newline,
-                      style: TextStyle(
-                        fontFamily: 'NotoSansSC',
-                        fontSize: 12.5,
-                        height: 1.6,
-                        color: c.ink,
-                      ),
-                      decoration: InputDecoration(
-                        border: InputBorder.none,
-                        hintText: _t('和 AI 说点什么…'),
-                        hintStyle: TextStyle(
-                          fontFamily: 'NotoSansSC',
-                          fontSize: 12.5,
-                          color: c.inkMuted,
-                        ),
-                      ),
-                      onSubmitted: (_) => _sendMessage(),
-                    ),
-                  ),
-                ),
-                const SizedBox(width: 8),
                 AnimatedBuilder(
-                  animation: chat,
+                  animation: widget.session,
                   builder: (context, _) {
-                    final busy = chat.busy;
-                    return GestureDetector(
-                      onTap: busy ? chat.cancel : _sendMessage,
+                    final selection = _selection;
+                    final quote = _selectedText();
+                    if (selection.isCollapsed ||
+                        quote.trim().isEmpty ||
+                        _dismissedQuoteKey == _quoteKey(selection)) {
+                      return const SizedBox.shrink();
+                    }
+                    return _QuoteBar(text: quote, onRemove: _dismissQuote);
+                  },
+                ),
+                Row(
+                  crossAxisAlignment: CrossAxisAlignment.end,
+                  children: [
+                    Expanded(
                       child: Container(
-                        width: 38,
-                        height: 38,
+                        constraints: const BoxConstraints(maxHeight: 112),
+                        padding: const EdgeInsets.symmetric(horizontal: 10),
                         decoration: BoxDecoration(
-                          color: busy ? c.danger : c.ink,
-                          borderRadius: BorderRadius.circular(10),
-                        ),
-                        child: Icon(
-                          busy ? LucideIcons.square : LucideIcons.arrowUp,
-                          size: 17,
                           color: c.paper,
+                          borderRadius: BorderRadius.circular(10),
+                          border: Border.all(color: c.line),
+                        ),
+                        child: TextField(
+                          controller: _composer,
+                          focusNode: _composerFocus,
+                          minLines: 1,
+                          maxLines: 4,
+                          textInputAction: TextInputAction.newline,
+                          style: TextStyle(
+                            fontFamily: 'NotoSansSC',
+                            fontSize: 12.5,
+                            height: 1.6,
+                            color: c.ink,
+                          ),
+                          decoration: InputDecoration(
+                            border: InputBorder.none,
+                            hintText: _t('和 AI 说点什么…'),
+                            hintStyle: TextStyle(
+                              fontFamily: 'NotoSansSC',
+                              fontSize: 12.5,
+                              color: c.inkMuted,
+                            ),
+                          ),
+                          onSubmitted: (_) => _sendMessage(),
                         ),
                       ),
-                    );
-                  },
+                    ),
+                    const SizedBox(width: 8),
+                    AnimatedBuilder(
+                      animation: chat,
+                      builder: (context, _) {
+                        final busy = chat.busy;
+                        return GestureDetector(
+                          onTap: busy ? chat.cancel : _sendMessage,
+                          child: Container(
+                            width: 38,
+                            height: 38,
+                            decoration: BoxDecoration(
+                              color: busy ? c.danger : c.ink,
+                              borderRadius: BorderRadius.circular(10),
+                            ),
+                            child: Icon(
+                              busy ? LucideIcons.square : LucideIcons.arrowUp,
+                              size: 17,
+                              color: c.paper,
+                            ),
+                          ),
+                        );
+                      },
+                    ),
+                  ],
                 ),
               ],
             ),
@@ -489,20 +629,24 @@ class _ActionChip extends StatelessWidget {
     required this.label,
     required this.enabled,
     required this.onTap,
+    this.dimmed = false,
   });
 
   final IconData icon;
   final String label;
   final bool enabled;
+
+  /// 没有选区时，依赖选区的动作只是变淡，点一下仍会提示先选中文字。
+  final bool dimmed;
   final VoidCallback onTap;
 
   @override
   Widget build(BuildContext context) {
     final c = AppPalette.of(context);
-    return GestureDetector(
+    final chip = GestureDetector(
       onTap: enabled ? onTap : null,
       child: Opacity(
-        opacity: enabled ? 1 : 0.45,
+        opacity: enabled ? (dimmed ? 0.55 : 1) : 0.45,
         child: Container(
           padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 5),
           decoration: BoxDecoration(
@@ -528,6 +672,8 @@ class _ActionChip extends StatelessWidget {
         ),
       ),
     );
+    if (!dimmed) return chip;
+    return Tooltip(message: _t('先选中一段文字'), child: chip);
   }
 }
 
@@ -558,7 +704,7 @@ class _EmptyChat extends StatelessWidget {
             ),
             const SizedBox(height: 6),
             Text(
-              _t('可以让我润色、续写，或者直接聊聊你的想法。'),
+              _t('可以让我润色、续写，或者直接聊聊你的想法。选中文字后提问会自动引用。'),
               textAlign: TextAlign.center,
               style: TextStyle(
                 fontFamily: 'NotoSansSC',
@@ -574,10 +720,133 @@ class _EmptyChat extends StatelessWidget {
   }
 }
 
+class _QuoteBar extends StatelessWidget {
+  const _QuoteBar({required this.text, required this.onRemove});
+
+  final String text;
+  final VoidCallback onRemove;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = AppPalette.of(context);
+    return Container(
+      width: double.infinity,
+      margin: const EdgeInsets.only(bottom: 8),
+      padding: const EdgeInsets.fromLTRB(9, 6, 2, 6),
+      decoration: BoxDecoration(
+        color: c.accentSoft.withValues(alpha: 0.55),
+        borderRadius: BorderRadius.circular(8),
+        border: Border.all(color: c.accent.withValues(alpha: 0.18)),
+      ),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Padding(
+            padding: const EdgeInsets.only(top: 1),
+            child: Icon(LucideIcons.textQuote, size: 12, color: c.accent),
+          ),
+          const SizedBox(width: 6),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  _t('引用选中文字'),
+                  style: TextStyle(
+                    fontFamily: 'NotoSansSC',
+                    fontSize: 9,
+                    fontWeight: FontWeight.w500,
+                    color: c.accent,
+                  ),
+                ),
+                const SizedBox(height: 2),
+                Text(
+                  text,
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontFamily: 'NotoSansSC',
+                    fontSize: 10.5,
+                    height: 1.5,
+                    color: c.inkSoft,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          SoftIconButton(
+            icon: LucideIcons.x,
+            tooltip: _t('取消引用'),
+            size: 24,
+            iconSize: 12,
+            onPressed: onRemove,
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _QuoteBlock extends StatelessWidget {
+  const _QuoteBlock({required this.text, required this.length});
+
+  final String text;
+  final int length;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = AppPalette.of(context);
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.fromLTRB(9, 6, 8, 7),
+      decoration: BoxDecoration(
+        color: c.paper.withValues(alpha: 0.72),
+        borderRadius: const BorderRadius.horizontal(right: Radius.circular(6)),
+        border: Border(
+          left: BorderSide(color: c.accent.withValues(alpha: 0.5), width: 2),
+        ),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Icon(LucideIcons.textQuote, size: 10, color: c.accent),
+              const SizedBox(width: 4),
+              Text(
+                _t('引用 · {n} 字', {'n': length}),
+                style: TextStyle(
+                  fontFamily: 'NotoSansSC',
+                  fontSize: 8.5,
+                  color: c.inkMuted,
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 3),
+          Text(
+            text,
+            maxLines: 5,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(
+              fontFamily: 'NotoSansSC',
+              fontSize: 11,
+              height: 1.6,
+              color: c.inkSoft,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
 class _Bubble extends StatelessWidget {
   const _Bubble({
     required this.role,
     required this.text,
+    this.quote = '',
+    this.action = '',
     this.error = false,
     this.interrupted = false,
     this.busy = false,
@@ -588,6 +857,8 @@ class _Bubble extends StatelessWidget {
 
   final AiRole role;
   final String text;
+  final String quote;
+  final String action;
   final bool error;
   final bool interrupted;
   final bool busy;
@@ -599,6 +870,9 @@ class _Bubble extends StatelessWidget {
   Widget build(BuildContext context) {
     final c = AppPalette.of(context);
     final user = role == AiRole.user;
+    final actionInfo = user ? _actionOf(action) : null;
+    final hasQuote = quote.trim().isNotEmpty;
+    final hasText = text.trim().isNotEmpty;
     return Padding(
       padding: EdgeInsets.only(
         left: user ? 34 : 0,
@@ -625,15 +899,51 @@ class _Bubble extends StatelessWidget {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                SelectableText(
-                  text,
-                  style: TextStyle(
-                    fontFamily: 'NotoSansSC',
-                    fontSize: 12.5,
-                    height: 1.75,
-                    color: error ? c.danger : c.inkSoft,
+                if (actionInfo != null)
+                  Padding(
+                    padding: EdgeInsets.only(
+                      bottom: hasQuote || hasText ? 7 : 0,
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(actionInfo.icon, size: 11, color: c.accent),
+                        const SizedBox(width: 5),
+                        Text(
+                          _t(actionInfo.label),
+                          style: TextStyle(
+                            fontFamily: 'NotoSansSC',
+                            fontSize: 9.5,
+                            fontWeight: FontWeight.w500,
+                            color: c.accent,
+                          ),
+                        ),
+                        if (!actionInfo.needsSelection) ...[
+                          const SizedBox(width: 6),
+                          Text(
+                            _t('基于整篇正文'),
+                            style: TextStyle(
+                              fontFamily: 'NotoSansSC',
+                              fontSize: 8.5,
+                              color: c.inkMuted,
+                            ),
+                          ),
+                        ],
+                      ],
+                    ),
                   ),
-                ),
+                if (hasQuote) _QuoteBlock(text: quote, length: quote.length),
+                if (hasQuote && hasText) const SizedBox(height: 7),
+                if (hasText)
+                  SelectableText(
+                    text,
+                    style: TextStyle(
+                      fontFamily: 'NotoSansSC',
+                      fontSize: 12.5,
+                      height: 1.75,
+                      color: error ? c.danger : c.inkSoft,
+                    ),
+                  ),
                 if (busy) ...[
                   const SizedBox(height: 6),
                   Row(
@@ -692,10 +1002,7 @@ class _Bubble extends StatelessWidget {
                 ),
               ),
             ),
-          if (actions != null) ...[
-            const SizedBox(height: 4),
-            actions!,
-          ],
+          if (actions != null) ...[const SizedBox(height: 4), actions!],
         ],
       ),
     );
@@ -727,8 +1034,7 @@ class _MessageActions extends StatelessWidget {
           _MiniAction(label: _t('用作标题'), onTap: onTitle!),
           _MiniAction(label: _t('复制'), onTap: onCopy),
         ] else ...[
-          if (showReplace)
-            _MiniAction(label: _t('替换选中'), onTap: onReplace),
+          if (showReplace) _MiniAction(label: _t('替换引用'), onTap: onReplace),
           _MiniAction(label: _t('插入'), onTap: onInsert),
           _MiniAction(label: _t('复制'), onTap: onCopy),
         ],
