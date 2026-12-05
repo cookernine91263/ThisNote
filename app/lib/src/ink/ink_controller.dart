@@ -97,6 +97,7 @@ class InkController extends ChangeNotifier {
           points: points,
           color: source.color,
           brush: source.brush,
+          frame: source.frame,
         ),
       );
     }
@@ -123,22 +124,34 @@ class InkController extends ChangeNotifier {
     onChanged?.call();
   }
 
-  /// 文档增删文字后，把落点往后（或往前）挪，墨迹继续跟着原来的字。
+  /// 旧版存档只有字符锚点，没有 freeze 过的版面坐标。编辑器第一次排版
+  /// 完成后把它补上：从这一刻起墨迹就钉在纸面上了，正文再改也不会推它。
+  bool freezeFrames(InkFrame? Function(int anchor) frameAt) {
+    var changed = false;
+    for (final stroke in _strokes) {
+      if (stroke.frame != null) continue;
+      final frame = frameAt(stroke.anchor);
+      if (frame == null) continue;
+      stroke.frame = frame;
+      changed = true;
+    }
+    if (changed) _changed();
+    return changed;
+  }
+
+  /// 文档增删文字后，把落点往后（或往前）挪，导出长图时继续贴着原来的字。
+  /// 编辑器里的位置由冻结的版面坐标决定，所以这里不触发重绘——正在写的
+  /// 长文不会因为正文变化把整层墨迹重画一遍。
   void shiftAnchors(int index, int removed, int inserted) {
     if (removed == 0 && inserted == 0) return;
     final delta = inserted - removed;
     final seen = <InkStroke>{};
-    var changed = false;
     void shift(InkStroke stroke) {
       if (!seen.add(stroke)) return;
       if (stroke.anchor >= index + removed) {
-        if (delta != 0) {
-          stroke.anchor += delta;
-          changed = true;
-        }
+        if (delta != 0) stroke.anchor += delta;
       } else if (stroke.anchor >= index) {
         stroke.anchor = index;
-        changed = true;
       }
     }
 
@@ -155,7 +168,6 @@ class InkController extends ChangeNotifier {
         shift(stroke);
       }
     }
-    if (changed) notifyListeners();
   }
 
   void undo() {

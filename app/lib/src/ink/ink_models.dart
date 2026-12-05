@@ -1,9 +1,15 @@
 /// 文章上的手写墨迹。
 ///
-/// 坐标不是固定像素，而是相对「落笔那一行的字头」归一化：
-/// x 除以行宽，y 与笔宽除以行高。换字号、换版面（长图导出）时，
-/// 墨迹会跟着那一行字一起缩放、移动，而不是钉死在某个像素坐标上。
+/// 每一笔落笔时会记下那一行在正文里的版面坐标（[InkFrame]），之后正文增删、
+/// 换字号、改窗口宽度都不会再重算这个坐标——墨迹钉在纸面上，不会被文字
+/// 推着走。点坐标仍然按落笔时的行框归一化，所以笔迹轮廓不依赖屏幕尺寸。
+///
+/// 导出长图没有编辑器版面可用，仍按 [InkStroke.anchor] 找回原来那一行，
+/// 再按导出排版的行宽 / 行高缩放，批注继续贴着当初那句话。
 library;
+
+import 'dart:math' as math;
+import 'dart:ui' show Offset;
 
 enum InkBrush {
   pen('pen'),
@@ -46,15 +52,49 @@ class InkPoint {
   }
 }
 
+/// 落笔那一行在正文排版里的位置与尺度，使用正文内容坐标（不是屏幕坐标）。
+class InkFrame {
+  const InkFrame(this.origin, this.width, this.height);
+
+  /// 字头左上角。
+  final Offset origin;
+  final double width;
+  final double height;
+
+  Offset point(InkPoint point) =>
+      origin + Offset(point.x * width, point.y * height);
+
+  double strokeWidth(InkPoint point) => math.max(0.5, point.w * height);
+
+  List<double> toJson() => [
+    _r(origin.dx),
+    _r(origin.dy),
+    _r(width),
+    _r(height),
+  ];
+
+  static InkFrame? fromJson(Object? json) {
+    if (json is! List || json.length < 4) return null;
+    final x = _d(json[0]);
+    final y = _d(json[1]);
+    final width = _d(json[2]);
+    final height = _d(json[3]);
+    if (width <= 0 || height <= 0) return null;
+    return InkFrame(Offset(x, y), width, height);
+  }
+}
+
 class InkStroke {
   InkStroke({
     required this.anchor,
     required this.points,
     required this.color,
     required this.brush,
+    this.frame,
   });
 
-  /// 落笔处对应的文档字符偏移。文字增删时它会跟着内容一起挪。
+  /// 落笔处对应的文档字符偏移。只在导出长图时用来找回原句；
+  /// 编辑器里的位置完全由 [frame] 决定。
   int anchor;
   final List<InkPoint> points;
 
@@ -62,11 +102,15 @@ class InkStroke {
   final int color;
   final InkBrush brush;
 
+  /// 落笔时的版面坐标。为空表示这是旧版存档，编辑器首次绘制时会补上。
+  InkFrame? frame;
+
   Map<String, dynamic> toJson() => {
     'a': anchor,
     'c': color,
     'b': brush.key,
     'p': [for (final point in points) point.toJson()],
+    if (frame != null) 'f': frame!.toJson(),
   };
 
   static InkStroke? fromJson(Object? json) {
@@ -78,6 +122,7 @@ class InkStroke {
       color: json['c'] is int ? json['c'] as int : 0xFF211E19,
       brush: InkBrush.fromKey(json['b']),
       points: [for (final item in raw) InkPoint.fromJson(item)],
+      frame: InkFrame.fromJson(json['f']),
     );
   }
 }

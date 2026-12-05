@@ -5,33 +5,6 @@ import 'package:flutter/material.dart';
 
 import 'ink_models.dart';
 
-/// 一笔墨迹落在这块版面上的位置与尺度。
-class InkFrame {
-  const InkFrame(this.origin, this.width, this.height);
-
-  /// 落笔那一行「字头」的左上角，控件局部坐标。
-  final Offset origin;
-  final double width;
-  final double height;
-
-  Offset point(InkPoint point) =>
-      origin + Offset(point.x * width, point.y * height);
-
-  double strokeWidth(InkPoint point) => math.max(0.5, point.w * height);
-}
-
-void paintInkStrokes(
-  Canvas canvas,
-  Iterable<InkStroke> strokes,
-  InkFrame? Function(int anchor) frameAt,
-) {
-  for (final stroke in strokes) {
-    final frame = frameAt(stroke.anchor);
-    if (frame == null) continue;
-    paintInkStroke(canvas, stroke, frame);
-  }
-}
-
 /// 把一笔画到画布上。钢笔是变宽实心轮廓，铅笔带一点颗粒，
 /// 马克笔是等宽半透明。
 void paintInkStroke(Canvas canvas, InkStroke stroke, InkFrame frame) {
@@ -285,6 +258,7 @@ class InkStrokeBuilder {
       anchor: anchor,
       color: color,
       brush: brush,
+      frame: frame,
       points: [
         for (var i = 0; i < _points.length; i++)
           InkPoint(
@@ -303,6 +277,7 @@ class InkStrokeBuilder {
       anchor: anchor,
       color: color,
       brush: brush,
+      frame: frame,
       points: [
         for (var i = 0; i < _points.length; i++)
           InkPoint(

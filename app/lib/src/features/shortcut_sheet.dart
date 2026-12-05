@@ -20,6 +20,8 @@ const Map<String, String> _en = <String, String>{
   '加粗': 'Bold',
   '倾斜': 'Italic',
   '下划线': 'Underline',
+  '增加缩进': 'Increase indent',
+  '减少缩进': 'Decrease indent',
   '视图': 'View',
   '白板': 'Board',
   '选择 / 连线 / 画笔 / 橡皮': 'Select / link / draw / erase',
@@ -110,6 +112,8 @@ Future<void> showShortcutSheet(BuildContext context) {
                           ('$mod + B', _t('加粗')),
                           ('$mod + I', _t('倾斜')),
                           ('$mod + U', _t('下划线')),
+                          ('Tab', _t('增加缩进')),
+                          ('Shift + Tab', _t('减少缩进')),
                         ]),
                         _group(context, _t('视图'), [
                           ('$mod + Shift + F', _t('专注模式')),

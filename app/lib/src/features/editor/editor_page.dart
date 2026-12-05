@@ -1593,6 +1593,10 @@ class _EditorCanvas extends StatelessWidget {
                                   scrollable: true,
                                   expands: true,
                                   autoFocus: false,
+                                  // Tab 增加一级缩进，Shift + Tab 退回一级。
+                                  // 默认会插入一个制表符，但 Flutter 只把它
+                                  // 排成一个空格的宽度，看上去像没有反应。
+                                  enableAlwaysIndentOnTab: true,
                                   customStyles: buildQuillStyles(
                                     c,
                                     scale: config.$2 * (typewriter ? 1.12 : 1),

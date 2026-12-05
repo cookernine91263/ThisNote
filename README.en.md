@@ -87,6 +87,7 @@ The interface can be switched between **中文 and English** at any time — on 
 - **Export the whole library as a Markdown folder** (images and `assets/` included)
 - **Import Markdown / plain text**: headings, bold/italic, inline code, links, lists, quotes, code blocks (with language) and dividers are preserved; you can also drop files onto the window
 - WebDAV backup upload / restore (your own server or Jianguoyun)
+- **LAN transfer**: Windows and Android on the same Wi-Fi find each other automatically (or connect by address); enter the 6-digit code shown on the receiving device to send selected notes with their images directly. Nothing goes through the cloud, and receiving stops when you leave the page
 
 ### AI (optional, off by default)
 
@@ -142,11 +143,11 @@ Say hi in the comments — I will answer.
 
 Already built in this environment:
 
-- `dist/ThisNote-Setup-2.3.0.exe` (Windows x64 installer, about 25 MB)
-- `dist/ThisNote-Android-2.3.0-arm64.apk` (Android 8.0+ arm64, signed, about 40 MB)
-- `dist/SHA256SUMS-2.3.0.txt`
+- `dist/ThisNote-Setup-2.4.0.exe` (Windows x64 installer, about 25 MB)
+- `dist/ThisNote-Android-2.4.0-arm64.apk` (Android 8.0+ arm64, signed, about 40 MB)
+- `dist/SHA256SUMS-2.4.0.txt`
 
-See `dist/安装说明.txt` for installation notes and `dist/release-2.3.0.md` for changes.
+See `dist/安装说明.txt` for installation notes and `dist/release-2.4.0.md` for changes.
 
 ## Tech stack
 
@@ -203,7 +204,7 @@ Installer:
 
 ```powershell
 & "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe" ..\installer\ThisNote.iss
-# output: dist/ThisNote-Setup-2.1.0.exe
+# output: dist/ThisNote-Setup-2.4.0.exe
 ```
 
 ### Android

@@ -23,6 +23,8 @@ import '../features/editor/huazi.dart';
 import '../ink/ink_controller.dart';
 import '../services/clipboard_image.dart';
 import '../services/docx_import.dart';
+import '../services/lan_bundle.dart';
+import '../services/lan_transfer.dart';
 import '../services/markdown_import.dart';
 import '../services/secrets_store.dart';
 import '../services/search_replace.dart';
@@ -37,6 +39,8 @@ const _en = <String, String>{
   '{title} 副本': '{title} (copy)',
   '导入的笔记': 'Imported note',
   '无题': 'Untitled',
+  '安卓设备': 'Android device',
+  '电脑': 'Computer',
 };
 
 enum SaveStatus { idle, saving, saved, error }
@@ -49,6 +53,12 @@ class AppState extends ChangeNotifier {
 
   /// 白板（"世界"）自己的状态。单独通知，避免拖动卡片时重建整个应用。
   late final BoardController boards = BoardController(store);
+
+  /// 局域网互传的接收服务。第一次打开互传页时才创建。
+  LanTransferService? _lanTransfer;
+  LanTransferService get lanTransfer =>
+      _lanTransfer ??= LanTransferService(onReceive: _receiveLanBundle);
+
   final Uuid _uuid = const Uuid();
   bool _secretsExternal = false;
 
@@ -391,6 +401,7 @@ class AppState extends ChangeNotifier {
     _libraryTimer?.cancel();
     _settingsTimer?.cancel();
     _queryTimer?.cancel();
+    unawaited(_lanTransfer?.stop());
     boards.dispose();
     session?.dispose();
     secondarySession?.dispose();
@@ -2371,6 +2382,46 @@ String _expandTemplateText(String input) {
       _restoringBackup = false;
       _notify();
     }
+  }
+
+  // ---------------------------------------------------------------------------
+  // 局域网互传
+  // ---------------------------------------------------------------------------
+
+  /// 设备名：优先用电脑 / 手机的系统名，取不到时用平台名。
+  String get lanDeviceName {
+    final host = Platform.localHostname.trim();
+    if (host.isNotEmpty && host.toLowerCase() != 'localhost') return host;
+    return Platform.isAndroid ? tr('安卓设备') : tr('电脑');
+  }
+
+  /// 开始接收。开启后同一 Wi-Fi 下的设备可以在互传页看到这台设备。
+  Future<void> startLanReceive() =>
+      lanTransfer.start(deviceName: lanDeviceName);
+
+  Future<void> stopLanReceive() => lanTransfer.stop();
+
+  /// 把选中的笔记（含正文里的图片）打包，交给发送端。
+  Future<Uint8List> buildLanBundleFor(Iterable<String> ids) async {
+    final selected = <Note>[];
+    for (final id in ids.toSet()) {
+      final note = await noteForExport(id);
+      if (note != null) selected.add(note);
+    }
+    if (selected.isEmpty) {
+      throw LanBundleException('No notes to send');
+    }
+    return buildLanBundle(store, selected, from: lanDeviceName);
+  }
+
+  Future<int> _receiveLanBundle(Uint8List bytes, String from) async {
+    final imported = await importLanBundle(store, bytes);
+    for (final note in imported) {
+      _indexSavedNote(note);
+    }
+    await store.persistLibrary(notes);
+    _notify();
+    return imported.length;
   }
 
   Future<void> reload() async {

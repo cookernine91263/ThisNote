@@ -26,6 +26,7 @@ import '../data/models.dart';
 import '../state/app_state.dart';
 import 'editor/color_picker.dart';
 import 'editor/huazi.dart';
+import 'lan_transfer_page.dart';
 import 'onboarding.dart';
 
 class SettingsPage extends StatelessWidget {
@@ -576,6 +577,17 @@ class SettingsPage extends StatelessWidget {
                         dense: true,
                         onPressed: () => _importMarkdown(context, state),
                       ),
+                      if (Platform.isWindows || Platform.isAndroid)
+                        SoftButton(
+                          icon: LucideIcons.wifi,
+                          label: _t('局域网互传'),
+                          dense: true,
+                          onPressed: () => Navigator.of(context).push(
+                            MaterialPageRoute(
+                              builder: (_) => const LanTransferPage(),
+                            ),
+                          ),
+                        ),
                       SoftButton(
                         icon: LucideIcons.folderOutput,
                         label: _t('导出全部 Markdown'),
@@ -637,7 +649,7 @@ class SettingsPage extends StatelessWidget {
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
                             Text(
-                              _t('此记 · ThisNote 2.1.0'),
+                              _t('此记 · ThisNote 2.4.0'),
                               style: TextStyle(
                                 fontFamily: 'NotoSansSC',
                                 fontSize: 12,
@@ -2131,6 +2143,7 @@ const Map<String, String> _en = <String, String>{
   '立即备份': 'Back up now',
   '从备份恢复': 'Restore from backup',
   '导入 Markdown': 'Import Markdown',
+  '局域网互传': 'LAN transfer',
   '导出全部 Markdown': 'Export all Markdown',
   '数据文件夹': 'Data folder',
   '清空回收站': 'Empty trash',
@@ -2144,7 +2157,7 @@ const Map<String, String> _en = <String, String>{
   '印章颜色跟随强调色，自定义颜色也会一起变':
       'The seal follows your accent color, including custom colors',
   '一个安静的本地写作空间': 'A quiet local writing space',
-  '此记 · ThisNote 2.1.0': 'ThisNote 2.1.0',
+  '此记 · ThisNote 2.4.0': 'ThisNote 2.4.0',
   '内置字体：思源黑体 / 思源宋体 / 霞鹜文楷 /\n'
           '马善政毛笔 / 站酷小薇 / 思源细体 / 得意黑 / 思源等宽，\n'
           '均为 SIL Open Font License。中、英、日与假名可同页混排。':

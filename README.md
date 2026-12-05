@@ -97,6 +97,7 @@
 - **整库导出为 Markdown 文件夹**（图片与 `assets/` 一起带走）
 - **导入 Markdown / 纯文本**：标题、粗斜体、行内代码、链接、列表、引用、代码块（含语言）、分隔线都会保留；也可以直接把文件拖进窗口
 - WebDAV 备份上传 / 恢复（自己的服务器或坚果云）
+- **局域网互传**：Windows 与 Android 在同一 Wi-Fi 下自动发现对方（或手动填写地址），输入接收端显示的 6 位配对码，就能把选中的笔记连同图片直接传到另一台设备；不经过云端，离开互传页即停止接收
 
 ### AI（可选，默认关闭）
 
@@ -155,11 +156,11 @@
 
 当前环境已生成：
 
-- `dist/ThisNote-Setup-2.3.0.exe`（Windows x64 安装包，约 25 MB）
-- `dist/ThisNote-Android-2.3.0-arm64.apk`（Android 8.0+ arm64，已签名，约 40 MB）
-- `dist/SHA256SUMS-2.3.0.txt`
+- `dist/ThisNote-Setup-2.4.0.exe`（Windows x64 安装包，约 25 MB）
+- `dist/ThisNote-Android-2.4.0-arm64.apk`（Android 8.0+ arm64，已签名，约 40 MB）
+- `dist/SHA256SUMS-2.4.0.txt`
 
-安装说明见 `dist/安装说明.txt`，更新内容见 `dist/release-2.3.0.md`。
+安装说明见 `dist/安装说明.txt`，更新内容见 `dist/release-2.4.0.md`。
 
 ## 技术栈
 
@@ -216,7 +217,7 @@ flutter build windows --release --split-debug-info=build/symbols/windows
 
 ```powershell
 & "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe" ..\installer\ThisNote.iss
-# 产物：dist/ThisNote-Setup-2.1.0.exe
+# 产物：dist/ThisNote-Setup-2.4.0.exe
 ```
 
 ### Android
